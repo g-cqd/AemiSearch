@@ -1,3 +1,6 @@
+internal import AemiKernel
+internal import AemiKernels
+
 /// Quantization, Hamming distance, int8 rescoring, and bounded top-K heap selection
 /// for offline binary/int8 semantic embeddings (`model2vec` / `document_vectors` / `document_chunks`).
 ///
@@ -25,14 +28,17 @@ public enum BinaryVectorScorer: Sendable {
         return out
     }
 
-    /// Computes Hamming bit distance between two equally-sized packed binary codes.
+    /// Computes Hamming bit distance between two equally-sized packed binary codes
+    /// via `AemiKernel.Popcount.hammingDistance` (NEON `vcnt` / x86-64 `POPCNT`).
     public static func hammingDistance(_ lhs: [UInt8], _ rhs: [UInt8]) -> Int {
         let count = min(lhs.count, rhs.count)
-        var distance = 0
-        for idx in 0 ..< count {
-            distance += Int((lhs[idx] ^ rhs[idx]).nonzeroBitCount)
+        guard count > 0 else { return 0 }
+        return lhs.withUnsafeBufferPointer { lp in
+            rhs.withUnsafeBufferPointer { rp in
+                guard let lb = lp.baseAddress, let rb = rp.baseAddress else { return 0 }
+                return unsafe AemiKernels.hammingDistance(lb, rb, count: count)
+            }
         }
-        return distance
     }
 
     /// Normalized binary cosine-like similarity in `[0, 1]` from Hamming distance.
@@ -49,10 +55,12 @@ public enum BinaryVectorScorer: Sendable {
     public static func dotInt8(query: [Float], quantizedPayload: [UInt8]) -> Float {
         let dims = query.count
         guard quantizedPayload.count == dims + 4 else { return 0 }
-        var sum: Float = 0
-        for idx in 0 ..< dims {
-            let signed = Int8(bitPattern: quantizedPayload[idx])
-            sum += query[idx] * Float(signed)
+        // SIMD mixed int8 * f32 dot product via `AemiKernel.VectorMath.dotInt8` (NEON / AVX2+FMA).
+        let sum = quantizedPayload.withUnsafeBytes { raw in
+            unsafe VectorMath.dotInt8(
+                query: query,
+                quantized: UnsafeRawBufferPointer(start: raw.baseAddress, count: dims)
+            )
         }
         let scaleBits =
             UInt32(quantizedPayload[dims])
@@ -77,13 +85,26 @@ public enum BinaryVectorScorer: Sendable {
         var heap: [ShortlistEntry] = []
         heap.reserveCapacity(cap)
 
-        for idx in 0 ..< codeCount {
-            let base = idx * codeByteWidth
-            var distance = 0
-            for byteOffset in 0 ..< codeByteWidth {
-                distance += Int((query[byteOffset] ^ packedCodes[base + byteOffset]).nonzeroBitCount)
+        // Single SIMD Hamming batch scan (`adf_hamming_scan`: NEON `vcnt`+`vpadalq_u8` / x86-64 `POPCNT`)
+        // followed by O(N log K) bounded max-heap selection.
+        var distances = [UInt32](repeating: 0, count: codeCount)
+        query.withUnsafeBufferPointer { qBuf in
+            packedCodes.withUnsafeBufferPointer { cBuf in
+                distances.withUnsafeMutableBufferPointer { dBuf in
+                    guard let qBase = qBuf.baseAddress, let cBase = cBuf.baseAddress, let dBase = dBuf.baseAddress
+                    else { return }
+                    unsafe AemiKernels.hammingScan(
+                        query: qBase,
+                        corpus: cBase,
+                        width: codeByteWidth,
+                        count: codeCount,
+                        into: dBase
+                    )
+                }
             }
-            let candidate = ShortlistEntry(index: idx, distance: distance)
+        }
+        for idx in 0 ..< codeCount {
+            let candidate = ShortlistEntry(index: idx, distance: Int(distances[idx]))
             if heap.count < cap {
                 heap.append(candidate)
                 siftUp(&heap, from: heap.count - 1)

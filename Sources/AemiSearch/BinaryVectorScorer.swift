@@ -82,11 +82,8 @@ public enum BinaryVectorScorer: Sendable {
         guard codeCount > 0 else { return [] }
 
         let cap = min(topK, codeCount)
-        var heap: [ShortlistEntry] = []
-        heap.reserveCapacity(cap)
-
         // Single SIMD Hamming batch scan (`adf_hamming_scan`: NEON `vcnt`+`vpadalq_u8` / x86-64 `POPCNT`)
-        // followed by O(N log K) bounded max-heap selection.
+        // followed by O(N log K) `AemiKernel.BoundedTopK` selection (exact `(distance, index)` tie-break).
         var distances = [UInt32](repeating: 0, count: codeCount)
         query.withUnsafeBufferPointer { qBuf in
             packedCodes.withUnsafeBufferPointer { cBuf in
@@ -103,47 +100,10 @@ public enum BinaryVectorScorer: Sendable {
                 }
             }
         }
+        var heap = BoundedTopK(capacity: cap)
         for idx in 0 ..< codeCount {
-            let candidate = ShortlistEntry(index: idx, distance: Int(distances[idx]))
-            if heap.count < cap {
-                heap.append(candidate)
-                siftUp(&heap, from: heap.count - 1)
-            } else if candidate.distance < heap[0].distance {
-                heap[0] = candidate
-                siftDown(&heap, from: 0)
-            }
+            heap.offer(dist: Int(distances[idx]), idx: idx)
         }
-        return heap.sorted { lhs, rhs in
-            lhs.distance != rhs.distance ? lhs.distance < rhs.distance : lhs.index < rhs.index
-        }
-    }
-
-    private static func isWorse(_ lhs: ShortlistEntry, than rhs: ShortlistEntry) -> Bool {
-        lhs.distance != rhs.distance ? lhs.distance > rhs.distance : lhs.index > rhs.index
-    }
-
-    private static func siftUp(_ heap: inout [ShortlistEntry], from start: Int) {
-        var child = start
-        while child > 0 {
-            let parent = (child - 1) >> 1
-            guard isWorse(heap[child], than: heap[parent]) else { break }
-            heap.swapAt(child, parent)
-            child = parent
-        }
-    }
-
-    private static func siftDown(_ heap: inout [ShortlistEntry], from start: Int) {
-        let count = heap.count
-        var parent = start
-        while true {
-            let left = parent * 2 + 1
-            let right = left + 1
-            var worst = parent
-            if left < count, isWorse(heap[left], than: heap[worst]) { worst = left }
-            if right < count, isWorse(heap[right], than: heap[worst]) { worst = right }
-            guard worst != parent else { break }
-            heap.swapAt(parent, worst)
-            parent = worst
-        }
+        return heap.sortedAscending().map { ShortlistEntry(index: $0.idx, distance: $0.dist) }
     }
 }

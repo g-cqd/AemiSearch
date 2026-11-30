@@ -13,7 +13,7 @@ let strictSettings: [SwiftSetting] = [
 let kernelSettings: [SwiftSetting] = strictSettings + [.strictMemorySafety()]
 
 let packageDependencies: [Package.Dependency] = [
-    .package(url: "https://github.com/Aemi-Studio/aemi.git", revision: "4a09fe9f7d8a0d3d3b0b406456e842eb7064a654")
+    .package(url: "https://github.com/g-cqd/Aemi.git", revision: "3086356640a9d5128a5fb460058c84c8ef1e7530")
 ]
 
 let package = Package(
@@ -27,9 +27,9 @@ let package = Package(
         .target(
             name: "AemiSearch",
             dependencies: [
-                .product(name: "AemiInterner", package: "aemi"), .product(name: "AemiKernel", package: "aemi"),
-                .product(name: "AemiKernels", package: "aemi"),
-                .product(name: "AemiText", package: "aemi")
+                .product(name: "AemiInterner", package: "Aemi"), .product(name: "AemiKernel", package: "Aemi"),
+                .product(name: "AemiKernels", package: "Aemi"),
+                .product(name: "AemiText", package: "Aemi")
             ],
             swiftSettings: kernelSettings
         ),

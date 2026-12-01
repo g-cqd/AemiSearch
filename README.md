@@ -1,6 +1,6 @@
 # AemiSearch
 
-In-memory full-text search index for Swift 6 built on [Aemi](https://github.com/Aemi-Studio/aemi): keyed term interning, identifier splitting, BM25 ranking, trigram typo and substring expansion, field/time filtering, snippet extraction, and checksummed binary snapshots.
+In-memory full-text search index for Swift 6 built on [Aemi](https://github.com/g-cqd/Aemi): keyed term interning, identifier splitting, BM25 ranking, trigram typo and substring expansion, field/time filtering, snippet extraction, and checksummed binary snapshots.
 
 ```swift
 import AemiSearch

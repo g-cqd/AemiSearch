@@ -152,10 +152,46 @@ public struct RaBitQIndex: Sendable {
     /// SIMD popcount estimator (`AemiKernels.rabitqScan4`).
     public func search(query: [Float], topK: Int) -> [ScoredHit] {
         guard count > 0, topK > 0, query.count == dimensions else { return [] }
+        let prepared = prepareQuery(query)
+        guard prepared.qNorm > 1e-12 else {
+            return (0 ..< min(topK, count)).map { ScoredHit(index: $0, score: dotCentroid[$0]) }
+        }
+
+        let rawDots = VectorMath.rabitqScan4(
+            queryPlanes: prepared.planes,
+            corpus: packedCodes,
+            width: byteWidth,
+            count: count
+        )
+        let invSqrtD = 1.0 / Float(paddedDims).squareRoot()
+        let baseShift = prepared.qDotC - prepared.cNormSq
+        let qBarLinearSum = Float(paddedDims) * prepared.qMin + prepared.delta * prepared.qBarSum
+
+        var shortlist = TopKHeap<ScoredHit>(capacity: min(topK, count)) { a, b in
+            a.score != b.score ? a.score > b.score : a.index < b.index
+        }
+        for v in 0 ..< count {
+            let dotOne = prepared.qMin * codePopcounts[v] + prepared.delta * Float(rawDots[v])
+            let oDotQ = (2.0 * dotOne - qBarLinearSum) * invSqrtD
+            let residualEst = residualNorms[v] * prepared.qNorm * oDotQ / alignment[v]
+            shortlist.insert(ScoredHit(index: v, score: residualEst + dotCentroid[v] + baseShift))
+        }
+        return shortlist.sortedElements()
+    }
+
+    private struct PreparedQuery {
+        let qNorm: Float
+        let qDotC: Float
+        let cNormSq: Float
+        let qMin: Float
+        let delta: Float
+        let qBarSum: Float
+        let planes: [UInt8]
+    }
+
+    private func prepareQuery(_ query: [Float]) -> PreparedQuery {
         let p = paddedDims
         let bw = byteWidth
-
-        // 1. Center & rotate query: q_rot = P(q - c)
         var qRot = [Float](repeating: 0, count: p)
         var qDotC: Float = 0
         var cNormSq: Float = 0
@@ -166,89 +202,38 @@ public struct RaBitQIndex: Sendable {
         }
         let qNorm = VectorMath.l2NormSquared(qRot).squareRoot()
         guard qNorm > 1e-12 else {
-            return (0 ..< min(topK, count)).map { ScoredHit(index: $0, score: dotCentroid[$0]) }
+            return PreparedQuery(qNorm: 0, qDotC: qDotC, cNormSq: cNormSq, qMin: 0, delta: 1, qBarSum: 0, planes: [])
         }
         VectorMath.orthogonalFWHTInPlace(&qRot)
         let invQNorm = 1.0 / qNorm
-        for i in 0 ..< p { qRot[i] *= invQNorm }
-
-        // 2. Scalar-quantize rotated unit query to 4-bit integers in [0, 15] across 4 bit-planes.
         var qMin = Float.greatestFiniteMagnitude
         var qMax = -Float.greatestFiniteMagnitude
         for i in 0 ..< p {
+            qRot[i] *= invQNorm
             if qRot[i] < qMin { qMin = qRot[i] }
             if qRot[i] > qMax { qMax = qRot[i] }
         }
         let delta = max((qMax - qMin) / 15.0, 1e-12)
         let invDelta = 1.0 / delta
-
         var planes = [UInt8](repeating: 0, count: 4 * bw)
-        var qSumFloat: Float = 0
         var qBarSum: Float = 0
         for i in 0 ..< p {
-            let scaled = (qRot[i] - qMin) * invDelta
-            let qInt = max(0, min(15, Int((scaled + 0.5).rounded(.down))))
-            qSumFloat += qRot[i]
+            let qInt = max(0, min(15, Int(((qRot[i] - qMin) * invDelta + 0.5).rounded(.down))))
             qBarSum += Float(qInt)
             let byteIdx = i >> 3
             let bitMask = UInt8(1 << (i & 7))
-            if (qInt & 1) != 0 { planes[byteIdx] |= bitMask }
-            if (qInt & 2) != 0 { planes[bw + byteIdx] |= bitMask }
-            if (qInt & 4) != 0 { planes[2 * bw + byteIdx] |= bitMask }
-            if (qInt & 8) != 0 { planes[3 * bw + byteIdx] |= bitMask }
-        }
-
-        // 3. Single SIMD batch scan over all corpus codes!
-        //    rawDots[v] = sum_{i: bit_i(v) == 1} qInt[i]
-        //    Since ō[i] = (2 * bit_i - 1) / sqrt(p) and qRot[i] ≈ qMin + delta * qInt[i]:
-        //      ⟨ō, q̄⟩ ≈ (2 * (qMin * popcount(v) + delta * rawDots[v]) - qSumFloat) / sqrt(p)
-        //      ⟨x - c, q - c⟩ ≈ ||x - c|| * ||q - c|| * ⟨ō, q̄⟩ / ⟨x̄, ō⟩
-        //      ⟨x, q⟩ = ⟨x - c, q - c⟩ + ⟨x, c⟩ + ⟨q, c⟩ - ||c||^2
-        let rawDots = VectorMath.rabitqScan4(queryPlanes: planes, corpus: packedCodes, width: bw, count: count)
-        let invSqrtD = 1.0 / Float(p).squareRoot()
-        let baseShift = qDotC - cNormSq
-        let qBarLinearSum = Float(p) * qMin + delta * qBarSum
-
-        // Top-K min-heap of ScoredHit (highest score wins)
-        let cap = min(topK, count)
-        var heap: [ScoredHit] = []
-        heap.reserveCapacity(cap)
-
-        @inline(__always)
-        func isBetter(_ a: ScoredHit, than b: ScoredHit) -> Bool {
-            a.score != b.score ? a.score > b.score : a.index < b.index
-        }
-
-        for v in 0 ..< count {
-            let dotOne = qMin * codePopcounts[v] + delta * Float(rawDots[v])
-            let oDotQ = (2.0 * dotOne - qBarLinearSum) * invSqrtD
-            let residualEst = residualNorms[v] * qNorm * oDotQ / alignment[v]
-            let est = residualEst + dotCentroid[v] + baseShift
-            let cand = ScoredHit(index: v, score: est)
-            if heap.count < cap {
-                heap.append(cand)
-                var child = heap.count - 1
-                while child > 0 {
-                    let parent = (child - 1) >> 1
-                    guard isBetter(heap[parent], than: heap[child]) else { break }
-                    heap.swapAt(parent, child)
-                    child = parent
-                }
-            } else if isBetter(cand, than: heap[0]) {
-                heap[0] = cand
-                var parent = 0
-                while true {
-                    let left = (parent << 1) + 1
-                    let right = left + 1
-                    var worst = parent
-                    if left < cap, isBetter(heap[worst], than: heap[left]) { worst = left }
-                    if right < cap, isBetter(heap[worst], than: heap[right]) { worst = right }
-                    if worst == parent { break }
-                    heap.swapAt(parent, worst)
-                    parent = worst
-                }
+            for bit in 0 ..< 4 where (qInt & (1 << bit)) != 0 {
+                planes[bit * bw + byteIdx] |= bitMask
             }
         }
-        return heap.sorted { isBetter($0, than: $1) }
+        return PreparedQuery(
+            qNorm: qNorm,
+            qDotC: qDotC,
+            cNormSq: cNormSq,
+            qMin: qMin,
+            delta: delta,
+            qBarSum: qBarSum,
+            planes: planes
+        )
     }
 }

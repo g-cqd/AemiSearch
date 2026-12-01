@@ -72,27 +72,26 @@ extension SearchIndex {
         let scale: Double
     }
 
-    private func searchBlockMax(
-        groups: [[(symbol: UInt32, weight: Double)]],
-        query: SearchQuery,
-        alpha: Double
-    ) -> [(number: Int, score: Double)] {
-        let documents = Double(count)
-        let average = Swift.max(1, Double(totalLength) / documents)
-        let k1 = Self.k1
-        let b = Self.b
-        let maxGroups = Swift.min(groups.count, 64)
+    private struct BlockScratch {
+        var scores = [Double](repeating: 0, count: SearchIndex.blockSize)
+        var matched = [UInt64](repeating: 0, count: SearchIndex.blockSize)
+        var best = [Double](repeating: 0, count: SearchIndex.blockSize)
+        var touchedLocal: [Int] = []
+        var blockTouched: [Int] = []
 
-        // Maximum possible field boost multiplier (1.0 when no boosts configured).
-        var maxFieldMultiplier = 1.0
-        for (_, valueMap) in query.fieldBoosts {
-            if let m = valueMap.values.max(), m > 1.0 { maxFieldMultiplier *= m }
+        init() {
+            touchedLocal.reserveCapacity(SearchIndex.blockSize)
+            blockTouched.reserveCapacity(SearchIndex.blockSize)
         }
+    }
 
-        // Build per-group cursors and locate active block ranges.
+    private func buildBlockCursors(
+        groups: [[(symbol: UInt32, weight: Double)]]
+    ) -> [[GroupTermCursor]] {
+        let documents = Double(count)
+        let k1 = Self.k1
         var cursors: [[GroupTermCursor]] = []
         cursors.reserveCapacity(groups.count)
-        var maxBlock = 0
         for g in groups {
             var gc: [GroupTermCursor] = []
             gc.reserveCapacity(g.count)
@@ -102,184 +101,174 @@ extension SearchIndex {
                 let rarity = log(1 + (documents - Double(list.count) + 0.5) / (Double(list.count) + 0.5))
                 let wr = weight * rarity
                 gc.append(GroupTermCursor(list: list, weightRarity: wr, scale: wr * (k1 + 1)))
-                let lastBlk = Int(list[list.count - 1].document) >> Self.blockShift
-                if lastBlk > maxBlock { maxBlock = lastBlk }
             }
             if !gc.isEmpty { cursors.append(gc) }
         }
+        return cursors
+    }
+
+    private func nextActiveBlock(in cursors: [[GroupTermCursor]]) -> Int {
+        var nextBlock = Int.max
+        for g in cursors {
+            for c in g where c.pos < c.list.count {
+                let blk = Int(c.list[c.pos].document) >> Self.blockShift
+                if blk < nextBlock { nextBlock = blk }
+            }
+        }
+        return nextBlock
+    }
+
+    private func blockUpperBound(
+        cursors: [[GroupTermCursor]],
+        blockStart: Int,
+        blockEnd: Int,
+        average: Double,
+        maxGroups: Int,
+        maxFieldMultiplier: Double
+    ) -> Double {
+        let k1 = Self.k1
+        let b = Self.b
+        var minLen = UInt32.max
+        for d in blockStart ..< blockEnd where lengths[d] < minLen {
+            minLen = lengths[d]
+        }
+        let minNorm = 1.0 - b + b * Double(minLen == .max ? 0 : minLen) / average
+        var blockUpperScore = 0.0
+        var activeGroups = 0
+        for (gIdx, group) in cursors.enumerated() {
+            var groupUpper = 0.0
+            var present = false
+            for c in group where c.pos < c.list.count && Int(c.list[c.pos].document) < blockEnd {
+                present = true
+                var maxTF: UInt32 = 0
+                var p = c.pos
+                while p < c.list.count, Int(c.list[p].document) < blockEnd {
+                    if c.list[p].frequency > maxTF { maxTF = c.list[p].frequency }
+                    p += 1
+                }
+                let f = Double(maxTF)
+                let ub = c.scale * f / (f + k1 * minNorm)
+                if ub > groupUpper { groupUpper = ub }
+            }
+            if present {
+                blockUpperScore += groupUpper
+                if gIdx < 64 { activeGroups += 1 }
+            }
+        }
+        let maxCoverage = Double(activeGroups) / Double(maxGroups)
+        return blockUpperScore * (1.0 + 2.0 * maxCoverage) * maxFieldMultiplier
+    }
+
+    private func advanceCursors(_ cursors: inout [[GroupTermCursor]], past blockEnd: Int) {
+        for gIdx in 0 ..< cursors.count {
+            for tIdx in 0 ..< cursors[gIdx].count {
+                var p = cursors[gIdx][tIdx].pos
+                let list = cursors[gIdx][tIdx].list
+                while p < list.count, Int(list[p].document) < blockEnd { p += 1 }
+                cursors[gIdx][tIdx].pos = p
+            }
+        }
+    }
+
+    private func scoreBlock(
+        cursors: inout [[GroupTermCursor]],
+        scratch: inout BlockScratch,
+        blockStart: Int,
+        blockEnd: Int,
+        average: Double
+    ) {
+        let k1 = Self.k1
+        let b = Self.b
+        for gIdx in 0 ..< cursors.count {
+            let bit: UInt64 = gIdx < 64 ? 1 << UInt64(gIdx) : 0
+            for tIdx in 0 ..< cursors[gIdx].count {
+                var p = cursors[gIdx][tIdx].pos
+                let list = cursors[gIdx][tIdx].list
+                let scale = cursors[gIdx][tIdx].scale
+                while p < list.count {
+                    let doc = Int(list[p].document)
+                    if doc >= blockEnd { break }
+                    let local = doc - blockStart
+                    let f = Double(list[p].frequency)
+                    let norm = 1.0 - b + b * Double(lengths[doc]) / average
+                    let val = scale * f / (f + k1 * norm)
+                    if scratch.best[local] == 0 { scratch.touchedLocal.append(local) }
+                    if val > scratch.best[local] { scratch.best[local] = val }
+                    p += 1
+                }
+                cursors[gIdx][tIdx].pos = p
+            }
+            for local in scratch.touchedLocal {
+                if scratch.scores[local] == 0 { scratch.blockTouched.append(local) }
+                scratch.scores[local] += scratch.best[local]
+                scratch.matched[local] |= bit
+                scratch.best[local] = 0
+            }
+            scratch.touchedLocal.removeAll(keepingCapacity: true)
+        }
+    }
+
+    private func searchBlockMax(
+        groups: [[(symbol: UInt32, weight: Double)]],
+        query: SearchQuery,
+        alpha: Double
+    ) -> [(number: Int, score: Double)] {
+        let average = Swift.max(1, Double(totalLength) / Double(count))
+        let maxGroups = Swift.min(groups.count, 64)
+        let maxFieldMultiplier = query.fieldBoosts.values.reduce(1.0) { acc, map in
+            guard let m = map.values.max(), m > 1.0 else { return acc }
+            return acc * m
+        }
+        var cursors = buildBlockCursors(groups: groups)
         guard !cursors.isEmpty else { return [] }
 
-        let limit = query.limit
-        // Top-K min-heap (worst element at index 0: lowest score, then oldest time).
-        var topK: [(number: Int, score: Double)] = []
-        topK.reserveCapacity(limit + 1)
-
-        @inline(__always)
-        func isBetter(_ a: (number: Int, score: Double), than b: (number: Int, score: Double)) -> Bool {
-            if a.score != b.score { return a.score > b.score }
-            return times[a.number] > times[b.number]
+        var topK = TopKHeap<(number: Int, score: Double)>(capacity: query.limit) { [times] a, b in
+            a.score != b.score ? a.score > b.score : times[a.number] > times[b.number]
         }
+        var scratch = BlockScratch()
 
-        @inline(__always)
-        func offerTopK(_ cand: (number: Int, score: Double)) {
-            if topK.count < limit {
-                topK.append(cand)
-                var child = topK.count - 1
-                while child > 0 {
-                    let parent = (child - 1) >> 1
-                    // Min-heap: parent must be WORSE than child
-                    guard isBetter(topK[parent], than: topK[child]) else {
-                        break
-                    }
-                    topK.swapAt(parent, child)
-                    child = parent
-                }
-            } else if isBetter(cand, than: topK[0]) {
-                topK[0] = cand
-                var parent = 0
-                let n = topK.count
-                while true {
-                    let left = (parent << 1) + 1
-                    let right = left + 1
-                    var worst = parent
-                    if left < n, isBetter(topK[worst], than: topK[left]) { worst = left }
-                    if right < n, isBetter(topK[worst], than: topK[right]) { worst = right }
-                    if worst == parent { break }
-                    topK.swapAt(parent, worst)
-                    parent = worst
-                }
-            }
-        }
-
-        // Fixed 128-slot stack-sized scratch reused across every block — O(1) memory regardless of corpus size!
-        var blockScores = [Double](repeating: 0, count: Self.blockSize)
-        var blockMatched = [UInt64](repeating: 0, count: Self.blockSize)
-        var blockBest = [Double](repeating: 0, count: Self.blockSize)
-        var touchedLocal: [Int] = []
-        touchedLocal.reserveCapacity(Self.blockSize)
-        var blockTouched: [Int] = []
-        blockTouched.reserveCapacity(Self.blockSize)
-
-        // Advance block by block (jumping directly to the smallest next document block across all active cursors).
         while true {
-            var nextBlock = Int.max
-            for gIdx in 0 ..< cursors.count {
-                for tIdx in 0 ..< cursors[gIdx].count {
-                    let pos = cursors[gIdx][tIdx].pos
-                    let list = cursors[gIdx][tIdx].list
-                    if pos < list.count {
-                        let blk = Int(list[pos].document) >> Self.blockShift
-                        if blk < nextBlock { nextBlock = blk }
-                    }
-                }
-            }
+            let nextBlock = nextActiveBlock(in: cursors)
             if nextBlock == Int.max { break }
-
             let blockStart = nextBlock << Self.blockShift
             let blockEnd = Swift.min(blockStart + Self.blockSize, count)
 
-            // Phase 1: Tight Block-Max upper bound for this 128-doc block.
-            // If we already have K hits, check whether this block can possibly beat topK[0].score.
-            let threshold = topK.count == limit ? topK[0].score : 0.0
-            if threshold > 0 {
-                // Compute minimum document length in this block (only over docs in blockStart..<blockEnd).
-                var minLen = UInt32.max
-                for d in blockStart ..< blockEnd {
-                    let l = lengths[d]
-                    if l < minLen { minLen = l }
-                }
-                let minNorm = 1.0 - b + b * Double(minLen == .max ? 0 : minLen) / average
-
-                var blockUpperScore = 0.0
-                var activeGroupsInBlock = 0
-                for gIdx in 0 ..< cursors.count {
-                    var groupUpper = 0.0
-                    var groupPresent = false
-                    for tIdx in 0 ..< cursors[gIdx].count {
-                        let c = cursors[gIdx][tIdx]
-                        if c.pos < c.list.count {
-                            let doc = Int(c.list[c.pos].document)
-                            if doc < blockEnd {
-                                groupPresent = true
-                                // Find max frequency within this block for tight upper bound
-                                var maxTF: UInt32 = 0
-                                var p = c.pos
-                                while p < c.list.count, Int(c.list[p].document) < blockEnd {
-                                    let f = c.list[p].frequency
-                                    if f > maxTF { maxTF = f }
-                                    p += 1
-                                }
-                                let f = Double(maxTF)
-                                let ub = c.scale * f / (f + k1 * minNorm)
-                                if ub > groupUpper { groupUpper = ub }
-                            }
-                        }
-                    }
-                    if groupPresent {
-                        blockUpperScore += groupUpper
-                        if gIdx < 64 { activeGroupsInBlock += 1 }
-                    }
-                }
-                let maxCoverage = Double(activeGroupsInBlock) / Double(maxGroups)
-                let totalUpper = blockUpperScore * (1.0 + 2.0 * maxCoverage) * maxFieldMultiplier
-                if totalUpper * alpha < threshold {
-                    // Safe prune! Advance all cursors past this block without scoring a single document.
-                    for gIdx in 0 ..< cursors.count {
-                        for tIdx in 0 ..< cursors[gIdx].count {
-                            var p = cursors[gIdx][tIdx].pos
-                            let list = cursors[gIdx][tIdx].list
-                            while p < list.count, Int(list[p].document) < blockEnd { p += 1 }
-                            cursors[gIdx][tIdx].pos = p
-                        }
-                    }
+            if topK.count == query.limit, let worst = topK.worst, worst.score > 0 {
+                let ub = blockUpperBound(
+                    cursors: cursors,
+                    blockStart: blockStart,
+                    blockEnd: blockEnd,
+                    average: average,
+                    maxGroups: maxGroups,
+                    maxFieldMultiplier: maxFieldMultiplier
+                )
+                if ub * alpha < worst.score {
+                    advanceCursors(&cursors, past: blockEnd)
                     continue
                 }
             }
 
-            // Phase 2: Score documents in this 128-doc block using O(128) scratch arrays.
-            for gIdx in 0 ..< cursors.count {
-                let bit: UInt64 = gIdx < 64 ? 1 << UInt64(gIdx) : 0
-                for tIdx in 0 ..< cursors[gIdx].count {
-                    var p = cursors[gIdx][tIdx].pos
-                    let list = cursors[gIdx][tIdx].list
-                    let scale = cursors[gIdx][tIdx].scale
-                    while p < list.count {
-                        let doc = Int(list[p].document)
-                        if doc >= blockEnd { break }
-                        let local = doc - blockStart
-                        let f = Double(list[p].frequency)
-                        let norm = 1.0 - b + b * Double(lengths[doc]) / average
-                        let val = scale * f / (f + k1 * norm)
-                        if blockBest[local] == 0 { touchedLocal.append(local) }
-                        if val > blockBest[local] { blockBest[local] = val }
-                        p += 1
-                    }
-                    cursors[gIdx][tIdx].pos = p
-                }
-                for local in touchedLocal {
-                    if blockScores[local] == 0 { blockTouched.append(local) }
-                    blockScores[local] += blockBest[local]
-                    blockMatched[local] |= bit
-                    blockBest[local] = 0
-                }
-                touchedLocal.removeAll(keepingCapacity: true)
-            }
-
-            for local in blockTouched {
+            scoreBlock(
+                cursors: &cursors,
+                scratch: &scratch,
+                blockStart: blockStart,
+                blockEnd: blockEnd,
+                average: average
+            )
+            for local in scratch.blockTouched {
                 let doc = blockStart + local
-                let rawScore = blockScores[local]
-                let mask = blockMatched[local]
-                blockScores[local] = 0
-                blockMatched[local] = 0
+                let rawScore = scratch.scores[local]
+                let mask = scratch.matched[local]
+                scratch.scores[local] = 0
+                scratch.matched[local] = 0
                 guard rawScore > 0, passes(doc, query) else { continue }
                 let coverage = Double(mask.nonzeroBitCount) / Double(maxGroups)
                 let finalScore = rawScore * (1.0 + 2.0 * coverage) * fieldBoostMultiplier(for: doc, query: query)
-                offerTopK((doc, finalScore))
+                topK.insert((doc, finalScore))
             }
-            blockTouched.removeAll(keepingCapacity: true)
+            scratch.blockTouched.removeAll(keepingCapacity: true)
         }
-
-        return topK.sorted { isBetter($0, than: $1) }
+        return topK.sortedElements()
     }
 
     // MARK: - Exhaustive reference scorer (oracle)

@@ -1,0 +1,156 @@
+import AemiKernel
+import AemiSearch
+import Foundation
+import Testing
+
+@Suite("Block-Max WAND/BMP, BM25F & RaBitQ")
+struct BlockMaxAndRaBitQTests {
+    @Test func blockMaxExactMatchesExhaustiveOracle() {
+        let index = SearchIndex()
+        let vocab = [
+            "swift", "network", "session", "cache", "graph", "dominator", "reachability",
+            "vector", "simd", "kernel", "parser", "syntax", "actor", "isolation", "leak", "cycle"
+        ]
+        var rng = SplitMix64(seed: 0xBEEF_CAFE_0001)
+        for d in 0 ..< 2_000 {
+            let len = 8 + Int(rng.next() % 24)
+            var words: [String] = []
+            words.reserveCapacity(len)
+            for _ in 0 ..< len {
+                words.append(vocab[Int(rng.next() % UInt64(vocab.count))])
+            }
+            if d % 97 == 0 { words.append("specialNeedleToken") }
+            index.add(
+                SearchDocument(
+                    text: words.joined(separator: " "),
+                    fields: ["kind": d % 5 == 0 ? "class" : "func"],
+                    time: Int64(d)
+                )
+            )
+        }
+
+        let queries = [
+            "swift network session",
+            "graph dominator reachability",
+            "specialNeedleToken swift",
+            "simd kernel vector parser",
+            "actor isolation leak cycle"
+        ]
+        for q in queries {
+            let exact = index.search(SearchQuery(q, limit: 15, expands: false, pruning: .exact))
+            let exhaustive = index.search(SearchQuery(q, limit: 15, expands: false, pruning: .exhaustive))
+            #expect(exact.map(\.document) == exhaustive.map(\.document), "doc order mismatch for '\(q)'")
+            for (e, ex) in zip(exact, exhaustive) {
+                #expect(abs(e.score - ex.score) < 1e-9, "score mismatch for '\(q)'")
+            }
+
+            // Also verify with BM25F fieldBoosts
+            let boosts = ["kind": ["class": 2.5]]
+            let exactB = index.search(SearchQuery(q, limit: 15, expands: false, fieldBoosts: boosts, pruning: .exact))
+            let exB = index.search(SearchQuery(q, limit: 15, expands: false, fieldBoosts: boosts, pruning: .exhaustive))
+            #expect(exactB.map(\.document) == exB.map(\.document))
+        }
+    }
+
+    @Test func rabitqBeatsNaiveBinaryOnAnisotropicEmbeddings() {
+        // Real transformer embeddings (MiniLM/Nomic) have strong mean anisotropy (non-zero centroid).
+        // Naive sign-bit quantization collapses when coordinates share a large positive bias;
+        // RaBitQ centers + FWHT-rotates and achieves dramatically higher recall@10 at the same 1-bit/dim!
+        let dims = 384
+        let n = 4_000
+        var rng = SplitMix64(seed: 0x5261_4269_7451_9999)
+
+        func nextUnitFloat() -> Float {
+            Float(Int64(bitPattern: rng.next() >> 1) % 2_000 - 1_000) / 1_000.0
+        }
+
+        // Anisotropic bias vector (mean shift + decaying variance, typical of real embeddings)
+        var bias = [Float](repeating: 0, count: dims)
+        for i in 0 ..< dims { bias[i] = 0.65 + (i % 7 == 0 ? 0.8 : 0.0) }
+
+        var vectors: [[Float]] = []
+        vectors.reserveCapacity(n)
+        for _ in 0 ..< n {
+            var v = [Float](repeating: 0, count: dims)
+            for i in 0 ..< dims {
+                v[i] = bias[i] + nextUnitFloat() * 0.25
+            }
+            VectorMath.normalizeInPlace(&v)
+            vectors.append(v)
+        }
+
+        let rabitq = RaBitQIndex(vectors: vectors)
+        let byteWidth = (dims + 7) / 8
+        var naivePacked: [UInt8] = []
+        naivePacked.reserveCapacity(n * byteWidth)
+        for v in vectors { naivePacked.append(contentsOf: BinaryVectorScorer.quantizeBinary(v)) }
+
+        let k = 10
+        var naiveRecall = 0.0
+        var rabitqRecall = 0.0
+        var sdotRecall = 0.0
+        let numQueries = 20
+
+        let quantizedCorpus = vectors.map { BinaryVectorScorer.quantizeInt8($0) }
+
+        for qIdx in 0 ..< numQueries {
+            var q = [Float](repeating: 0, count: dims)
+            for i in 0 ..< dims { q[i] = bias[i] + nextUnitFloat() * 0.25 }
+            VectorMath.normalizeInPlace(&q)
+
+            // Exact top-10 ground truth
+            let exactTop = Set(
+                (0 ..< n).map { ($0, VectorMath.dot(q, vectors[$0])) }
+                    .sorted { $0.1 > $1.1 }
+                    .prefix(k)
+                    .map(\.0)
+            )
+
+            // Naive sign-bit Hamming top-10
+            let qBin = BinaryVectorScorer.quantizeBinary(q)
+            let naiveTop = Set(
+                BinaryVectorScorer.shortlist(query: qBin, packedCodes: naivePacked, codeByteWidth: byteWidth, topK: k)
+                    .map(\.index)
+            )
+            naiveRecall += Double(exactTop.intersection(naiveTop).count) / Double(k)
+
+            // RaBitQ top-10
+            let rbTop = Set(rabitq.search(query: q, topK: k).map(\.index))
+            rabitqRecall += Double(exactTop.intersection(rbTop).count) / Double(k)
+
+            // SDOT int8 x int8 top-10
+            let (qI8, qScale) = BinaryVectorScorer.quantizeInt8(q)
+            let sdotTop = Set(
+                (0 ..< n)
+                    .map {
+                        (
+                            $0,
+                            BinaryVectorScorer.dotInt8SDOT(
+                                query: qI8,
+                                queryScale: qScale,
+                                corpus: quantizedCorpus[$0].codes,
+                                corpusScale: quantizedCorpus[$0].scale
+                            )
+                        )
+                    }
+                    .sorted { $0.1 > $1.1 }
+                    .prefix(k)
+                    .map(\.0)
+            )
+            sdotRecall += Double(exactTop.intersection(sdotTop).count) / Double(k)
+            _ = qIdx
+        }
+
+        naiveRecall /= Double(numQueries)
+        rabitqRecall /= Double(numQueries)
+        sdotRecall /= Double(numQueries)
+        print(
+            "RECALL@10 (anisotropic 4000x384): naiveBinary=\(String(format: "%.1f%%", naiveRecall * 100))  RaBitQ=\(String(format: "%.1f%%", rabitqRecall * 100))  int8SDOT=\(String(format: "%.1f%%", sdotRecall * 100))"
+        )
+        #expect(
+            rabitqRecall > naiveRecall + 0.15,
+            "RaBitQ (\(rabitqRecall)) should dramatically beat naive binary (\(naiveRecall))"
+        )
+        #expect(sdotRecall >= 0.75)
+    }
+}

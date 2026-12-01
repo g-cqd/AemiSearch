@@ -70,6 +70,37 @@ public enum BinaryVectorScorer: Sendable {
         return sum * Float(bitPattern: scaleBits)
     }
 
+    /// Quantizes an `fp32` vector into signed `int8` bytes + scale (`max(|v|) / 127`) for `ARMv8.2 SDOT`
+    /// (`VectorMath.dotInt8Int8`) scoring.
+    public static func quantizeInt8(_ vector: [Float]) -> (codes: [Int8], scale: Float) {
+        guard !vector.isEmpty else { return ([], 0) }
+        var maxAbs: Float = 0
+        for v in vector {
+            let a = abs(v)
+            if a > maxAbs { maxAbs = a }
+        }
+        guard maxAbs > 1e-12 else { return ([Int8](repeating: 0, count: vector.count), 0) }
+        let scale = maxAbs / 127.0
+        let inv = 127.0 / maxAbs
+        var out = [Int8](repeating: 0, count: vector.count)
+        for i in 0 ..< vector.count {
+            let q = Int((vector[i] * inv).rounded())
+            out[i] = Int8(max(-127, min(127, q)))
+        }
+        return (out, scale)
+    }
+
+    /// Quantized `int8 x int8` dot product powered by ARMv8.2 `SDOT` (`vdotq_s32`) / AVX2 via `VectorMath.dotInt8Int8`.
+    public static func dotInt8SDOT(
+        query: [Int8],
+        queryScale: Float,
+        corpus: [Int8],
+        corpusScale: Float
+    ) -> Float {
+        guard !query.isEmpty, query.count == corpus.count else { return 0 }
+        return Float(VectorMath.dotInt8Int8(query, corpus)) * (queryScale * corpusScale)
+    }
+
     /// Selects the `topK` closest packed binary codes in a single linear pass using a bounded max-heap.
     public static func shortlist(
         query: [UInt8],

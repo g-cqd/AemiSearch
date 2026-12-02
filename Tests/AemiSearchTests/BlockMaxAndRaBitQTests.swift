@@ -153,4 +153,22 @@ struct BlockMaxAndRaBitQTests {
         )
         #expect(sdotRecall >= 0.75)
     }
+
+    @Test func `convex combination hybrid fusion preserves calibrated score dominance`() {
+        let lexical = HybridRankFusion.RankedList(
+            keys: ["docA", "docB", "docC"],
+            weight: 0.7,
+            scores: ["docA": 12.0, "docB": 2.0, "docC": 1.0]
+        )
+        let dense = HybridRankFusion.RankedList(
+            keys: ["docB", "docA", "docD"],
+            weight: 0.3,
+            scores: ["docB": 0.90, "docA": 0.88, "docD": 0.50]
+        )
+        let fusedMinMax = HybridRankFusion.fuseConvex([lexical, dense], normalization: .minMax)
+        let fusedTMM = HybridRankFusion.fuseConvex([lexical, dense], normalization: .theoreticalMax())
+        #expect((fusedMinMax["docA"] ?? 0) > (fusedMinMax["docB"] ?? 0))
+        #expect((fusedTMM["docA"] ?? 0) > (fusedTMM["docB"] ?? 0))
+        #expect((fusedTMM["docB"] ?? 0) > (fusedTMM["docD"] ?? 0))
+    }
 }

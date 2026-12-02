@@ -19,6 +19,65 @@ public final class SearchIndex {
     var text: [UInt8] = []
     var totalLength = 0
 
+    /// Cached minimum document length for each 128-doc block (updated incrementally on search).
+    var blockMinLengths: [UInt32] = []
+    var blockMinIndexedDocs = 0
+
+    /// Lazy per-term block skip index for O(1) Block-Max upper bounds and O(1) pruned-block skipping
+    /// (Mallia, Suel, Tonellotto, SIGIR 2024; Lemire & Boytsov, SPE 2015).
+    struct BlockSkipEntry {
+        let blockID: UInt32
+        let endOffset: UInt32
+        let maxTF: UInt32
+    }
+
+    struct TermSkipTable {
+        var indexedPostings: Int = 0
+        var entries: [BlockSkipEntry] = []
+    }
+
+    var termSkipTables: [UInt32: TermSkipTable] = [:]
+
+    /// Ensures `blockMinLengths` covers all `count` documents in O(newDocs) amortized time.
+    func ensureBlockMinLengths() {
+        guard blockMinIndexedDocs < count else { return }
+        let blockCount = (count + Self.blockSize - 1) >> Self.blockShift
+        if blockMinLengths.count < blockCount {
+            blockMinLengths.append(contentsOf: repeatElement(UInt32.max, count: blockCount - blockMinLengths.count))
+        }
+        for d in blockMinIndexedDocs ..< count {
+            let blk = d >> Self.blockShift
+            let len = lengths[d]
+            if len < blockMinLengths[blk] { blockMinLengths[blk] = len }
+        }
+        blockMinIndexedDocs = count
+    }
+
+    /// Returns the up-to-date block skip table for `symbol` (built/extended lazily in O(newPostings)).
+    func skipTable(for symbol: UInt32) -> [BlockSkipEntry] {
+        let list = postings[Int(symbol)]
+        guard list.count >= 16 else { return [] }
+        if let existing = termSkipTables[symbol], existing.indexedPostings == list.count {
+            return existing.entries
+        }
+        var entries: [BlockSkipEntry] = []
+        entries.reserveCapacity((list.count >> 3) + 1)
+        var i = 0
+        while i < list.count {
+            let blk = list[i].document >> Self.blockShift
+            var maxTF = list[i].frequency
+            i += 1
+            while i < list.count, (list[i].document >> Self.blockShift) == blk {
+                let f = list[i].frequency
+                if f > maxTF { maxTF = f }
+                i += 1
+            }
+            entries.append(BlockSkipEntry(blockID: blk, endOffset: UInt32(i), maxTF: maxTF))
+        }
+        termSkipTables[symbol] = TermSkipTable(indexedPostings: list.count, entries: entries)
+        return entries
+    }
+
     /// How many documents it holds.
     public var count: Int { lengths.count }
     /// How many distinct terms.

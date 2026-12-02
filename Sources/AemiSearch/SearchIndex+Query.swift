@@ -66,8 +66,10 @@ extension SearchIndex {
 
     private struct GroupTermCursor {
         let list: [Posting]
+        let skips: [BlockSkipEntry]
         let weightRarity: Double
         var pos: Int = 0
+        var skipIdx: Int = 0
         /// Precomputed upper-bound BM25 factor `weightRarity * (k1 + 1)` for fast block bound.
         let scale: Double
     }
@@ -88,6 +90,7 @@ extension SearchIndex {
     private func buildBlockCursors(
         groups: [[(symbol: UInt32, weight: Double)]]
     ) -> [[GroupTermCursor]] {
+        ensureBlockMinLengths()
         let documents = Double(count)
         let k1 = Self.k1
         var cursors: [[GroupTermCursor]] = []
@@ -100,7 +103,14 @@ extension SearchIndex {
                 guard !list.isEmpty else { continue }
                 let rarity = log(1 + (documents - Double(list.count) + 0.5) / (Double(list.count) + 0.5))
                 let wr = weight * rarity
-                gc.append(GroupTermCursor(list: list, weightRarity: wr, scale: wr * (k1 + 1)))
+                gc.append(
+                    GroupTermCursor(
+                        list: list,
+                        skips: skipTable(for: sym),
+                        weightRarity: wr,
+                        scale: wr * (k1 + 1)
+                    )
+                )
             }
             if !gc.isEmpty { cursors.append(gc) }
         }
@@ -111,7 +121,12 @@ extension SearchIndex {
         var nextBlock = Int.max
         for g in cursors {
             for c in g where c.pos < c.list.count {
-                let blk = Int(c.list[c.pos].document) >> Self.blockShift
+                let blk: Int
+                if c.skipIdx < c.skips.count {
+                    blk = Int(c.skips[c.skipIdx].blockID)
+                } else {
+                    blk = Int(c.list[c.pos].document) >> Self.blockShift
+                }
                 if blk < nextBlock { nextBlock = blk }
             }
         }
@@ -120,7 +135,7 @@ extension SearchIndex {
 
     private func blockUpperBound(
         cursors: [[GroupTermCursor]],
-        blockStart: Int,
+        blockID: Int,
         blockEnd: Int,
         average: Double,
         maxGroups: Int,
@@ -128,24 +143,31 @@ extension SearchIndex {
     ) -> Double {
         let k1 = Self.k1
         let b = Self.b
-        var minLen = UInt32.max
-        for d in blockStart ..< blockEnd where lengths[d] < minLen {
-            minLen = lengths[d]
-        }
+        let minLen = blockID < blockMinLengths.count ? blockMinLengths[blockID] : 0
         let minNorm = 1.0 - b + b * Double(minLen == .max ? 0 : minLen) / average
+        let targetBlk = UInt32(blockID)
         var blockUpperScore = 0.0
         var activeGroups = 0
         for (gIdx, group) in cursors.enumerated() {
             var groupUpper = 0.0
             var present = false
-            for c in group where c.pos < c.list.count && Int(c.list[c.pos].document) < blockEnd {
-                present = true
-                var maxTF: UInt32 = 0
-                var p = c.pos
-                while p < c.list.count, Int(c.list[p].document) < blockEnd {
-                    if c.list[p].frequency > maxTF { maxTF = c.list[p].frequency }
-                    p += 1
+            for c in group where c.pos < c.list.count {
+                let maxTF: UInt32
+                if c.skipIdx < c.skips.count {
+                    let entry = c.skips[c.skipIdx]
+                    guard entry.blockID == targetBlk else { continue }
+                    maxTF = entry.maxTF
+                } else {
+                    guard Int(c.list[c.pos].document) < blockEnd else { continue }
+                    var m: UInt32 = 0
+                    var p = c.pos
+                    while p < c.list.count, Int(c.list[p].document) < blockEnd {
+                        if c.list[p].frequency > m { m = c.list[p].frequency }
+                        p += 1
+                    }
+                    maxTF = m
                 }
+                present = true
                 let f = Double(maxTF)
                 let ub = c.scale * f / (f + k1 * minNorm)
                 if ub > groupUpper { groupUpper = ub }
@@ -159,13 +181,23 @@ extension SearchIndex {
         return blockUpperScore * (1.0 + 2.0 * maxCoverage) * maxFieldMultiplier
     }
 
-    private func advanceCursors(_ cursors: inout [[GroupTermCursor]], past blockEnd: Int) {
+    private func advanceCursors(_ cursors: inout [[GroupTermCursor]], blockID: Int, past blockEnd: Int) {
+        let targetBlk = UInt32(blockID)
         for gIdx in 0 ..< cursors.count {
             for tIdx in 0 ..< cursors[gIdx].count {
-                var p = cursors[gIdx][tIdx].pos
-                let list = cursors[gIdx][tIdx].list
-                while p < list.count, Int(list[p].document) < blockEnd { p += 1 }
-                cursors[gIdx][tIdx].pos = p
+                let sIdx = cursors[gIdx][tIdx].skipIdx
+                let skips = cursors[gIdx][tIdx].skips
+                if sIdx < skips.count {
+                    if skips[sIdx].blockID == targetBlk {
+                        cursors[gIdx][tIdx].pos = Int(skips[sIdx].endOffset)
+                        cursors[gIdx][tIdx].skipIdx = sIdx + 1
+                    }
+                } else {
+                    var p = cursors[gIdx][tIdx].pos
+                    let list = cursors[gIdx][tIdx].list
+                    while p < list.count, Int(list[p].document) < blockEnd { p += 1 }
+                    cursors[gIdx][tIdx].pos = p
+                }
             }
         }
     }
@@ -173,19 +205,25 @@ extension SearchIndex {
     private func scoreBlock(
         cursors: inout [[GroupTermCursor]],
         scratch: inout BlockScratch,
+        blockID: Int,
         blockStart: Int,
         blockEnd: Int,
         average: Double
     ) {
         let k1 = Self.k1
         let b = Self.b
+        let targetBlk = UInt32(blockID)
         for gIdx in 0 ..< cursors.count {
             let bit: UInt64 = gIdx < 64 ? 1 << UInt64(gIdx) : 0
             for tIdx in 0 ..< cursors[gIdx].count {
+                let sIdx = cursors[gIdx][tIdx].skipIdx
+                let skips = cursors[gIdx][tIdx].skips
+                if sIdx < skips.count, skips[sIdx].blockID != targetBlk { continue }
                 var p = cursors[gIdx][tIdx].pos
                 let list = cursors[gIdx][tIdx].list
                 let scale = cursors[gIdx][tIdx].scale
-                while p < list.count {
+                let endLimit = sIdx < skips.count ? Int(skips[sIdx].endOffset) : list.count
+                while p < endLimit {
                     let doc = Int(list[p].document)
                     if doc >= blockEnd { break }
                     let local = doc - blockStart
@@ -197,6 +235,7 @@ extension SearchIndex {
                     p += 1
                 }
                 cursors[gIdx][tIdx].pos = p
+                if sIdx < skips.count { cursors[gIdx][tIdx].skipIdx = sIdx + 1 }
             }
             for local in scratch.touchedLocal {
                 if scratch.scores[local] == 0 { scratch.blockTouched.append(local) }
@@ -236,14 +275,14 @@ extension SearchIndex {
             if topK.count == query.limit, let worst = topK.worst, worst.score > 0 {
                 let ub = blockUpperBound(
                     cursors: cursors,
-                    blockStart: blockStart,
+                    blockID: nextBlock,
                     blockEnd: blockEnd,
                     average: average,
                     maxGroups: maxGroups,
                     maxFieldMultiplier: maxFieldMultiplier
                 )
                 if ub * alpha < worst.score {
-                    advanceCursors(&cursors, past: blockEnd)
+                    advanceCursors(&cursors, blockID: nextBlock, past: blockEnd)
                     continue
                 }
             }
@@ -251,6 +290,7 @@ extension SearchIndex {
             scoreBlock(
                 cursors: &cursors,
                 scratch: &scratch,
+                blockID: nextBlock,
                 blockStart: blockStart,
                 blockEnd: blockEnd,
                 average: average

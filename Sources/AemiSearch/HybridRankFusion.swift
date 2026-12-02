@@ -33,6 +33,57 @@ public enum HybridRankFusion: Sendable {
         return normalized
     }
 
+    /// Score normalization strategy for Convex Combination hybrid fusion (Bruch, Gai & Ingber, ACM TOIS 2023).
+    public enum ScoreNormalization: Sendable, Equatable {
+        /// Empirical min-max scaling into `[0, 1]` over each list's returned candidates.
+        case minMax
+        /// Theoretical-minimum-max scaling (`score / max(maxScore, floor)`) preserving zero baseline for
+        /// unbounded non-negative lexical scores (BM25/BM25F) when all returned scores are strong.
+        case theoreticalMax(floor: Double = 1e-9)
+    }
+
+    /// Combines multiple ranked lists via normalized Convex Combination (`sum_i (w_i / sumW) * norm(s_i)`),
+    /// per Bruch, Gai & Ingber (ACM TOIS 2023: *An Analysis of Fusion Functions for Hybrid Retrieval*).
+    ///
+    /// Outperforms rank-only RRF in out-of-domain NDCG@10 whenever calibrated relevance scores are available,
+    /// falling back gracefully to reciprocal rank `(count - rank) / count` for any list without raw scores.
+    public static func fuseConvex(
+        _ lists: [RankedList],
+        normalization: ScoreNormalization = .minMax
+    ) -> [String: Double] {
+        let totalWeight = lists.reduce(0.0) { $0 + Swift.max(0.0, $1.weight) }
+        guard totalWeight > 0 else { return [:] }
+        var fused: [String: Double] = [:]
+        for list in lists where list.weight > 0 {
+            let alpha = list.weight / totalWeight
+            let normalized: [String: Double]
+            if let scores = list.scores, !scores.isEmpty {
+                switch normalization {
+                    case .minMax:
+                        normalized = normalizeScores(scores)
+                    case .theoreticalMax(let floor):
+                        let peak = Swift.max(scores.values.max() ?? 0.0, Swift.max(floor, 1e-12))
+                        var map: [String: Double] = [:]
+                        map.reserveCapacity(scores.count)
+                        for (k, v) in scores { map[k] = Swift.max(0.0, v / peak) }
+                        normalized = map
+                }
+            } else {
+                let denom = Double(Swift.max(1, list.keys.count))
+                var map: [String: Double] = [:]
+                map.reserveCapacity(list.keys.count)
+                for (rank, key) in list.keys.enumerated() {
+                    map[key] = Double(list.keys.count - rank) / denom
+                }
+                normalized = map
+            }
+            for key in list.keys {
+                fused[key, default: 0] += alpha * (normalized[key] ?? 0.0)
+            }
+        }
+        return fused
+    }
+
     /// Combines multiple ranked lists via weighted RRF plus optional `beta * weight * normalizedScore`.
     ///
     /// Weighting lexical lists above semantic lists preserves the exact-match dominance invariant

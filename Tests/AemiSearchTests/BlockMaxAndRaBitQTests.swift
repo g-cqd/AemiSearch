@@ -171,4 +171,28 @@ struct BlockMaxAndRaBitQTests {
         #expect((fusedTMM["docA"] ?? 0) > (fusedTMM["docB"] ?? 0))
         #expect((fusedTMM["docB"] ?? 0) > (fusedTMM["docD"] ?? 0))
     }
+
+    @Test func `BP128Block bit-packs 128 sorted docIDs at minimal bit-width and unpacks bit-exactly`() {
+        // Dense consecutive run (delta == 1 -> 0 delta bits -> 10 bytes for 128 docIDs = 51x compression!)
+        let dense = (1000 ..< 1128).map { UInt32($0) }
+        let denseBlock = BP128Block(docIDs: dense, maxTF: 7)
+        #expect(denseBlock.deltaBits == 0)
+        #expect(denseBlock.byteSize == 10)
+        var out = [UInt32](repeating: 0, count: 128)
+        let n1 = out.withUnsafeMutableBufferPointer { buf in denseBlock.decode(into: buf.baseAddress!) }
+        #expect(n1 == 128 && out == dense)
+
+        // Sparse realistic postings (average gap ~12 -> 5-6 bits/doc -> ~6x smaller than 512B!)
+        var sparse: [UInt32] = [42]
+        var cur: UInt32 = 42
+        for i in 1 ..< 128 {
+            cur += UInt32((i * 7) % 29 + 1)
+            sparse.append(cur)
+        }
+        let sparseBlock = BP128Block(docIDs: sparse, maxTF: 3)
+        #expect(sparseBlock.deltaBits <= 5)
+        #expect(sparseBlock.byteSize < 100)  // vs 512 bytes uncompressed (>5x smaller!)
+        let n2 = out.withUnsafeMutableBufferPointer { buf in sparseBlock.decode(into: buf.baseAddress!) }
+        #expect(n2 == 128 && out == sparse)
+    }
 }

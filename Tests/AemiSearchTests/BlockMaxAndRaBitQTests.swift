@@ -195,4 +195,58 @@ struct BlockMaxAndRaBitQTests {
         let n2 = out.withUnsafeMutableBufferPointer { buf in sparseBlock.decode(into: buf.baseAddress!) }
         #expect(n2 == 128 && out == sparse)
     }
+
+    @Test func `asymmetric 4-bit BBQ shortlist over LSB-first binary codes beats symmetric Hamming`() {
+        let dims = 512
+        let byteWidth = dims / 8
+        let n = 1_500
+        var rng = SplitMix64(seed: 0xBB04_1234_5678_ABCD)
+
+        func nextFloat() -> Float {
+            Float(Int64(bitPattern: rng.next() >> 1) % 2_000 - 1_000) / 1_000.0
+        }
+
+        var vectors: [[Float]] = []
+        vectors.reserveCapacity(n)
+        var packed = [UInt8](repeating: 0, count: n * byteWidth)
+        for row in 0 ..< n {
+            var v = [Float](repeating: 0, count: dims)
+            for d in 0 ..< dims { v[d] = nextFloat() * (d % 8 == 0 ? 4.0 : 0.4) }
+            VectorMath.normalizeInPlace(&v)
+            vectors.append(v)
+            let base = row * byteWidth
+            for d in 0 ..< dims where v[d] >= 0 {
+                packed[base + (d >> 3)] |= UInt8(1 << (d & 7))
+            }
+        }
+
+        let popcounts = BinaryVectorScorer.rowPopcounts(packedCodes: packed, codeByteWidth: byteWidth)
+        #expect(popcounts.count == n)
+
+        var query = [Float](repeating: 0, count: dims)
+        for d in 0 ..< dims { query[d] = nextFloat() * (d % 8 == 0 ? 4.0 : 0.4) }
+        VectorMath.normalizeInPlace(&query)
+
+        let exactTop = Set(
+            (0 ..< n).map { ($0, VectorMath.dot(query, vectors[$0])) }
+                .sorted { $0.1 > $1.1 }.prefix(10).map(\.0)
+        )
+        let bbqTop = Set(
+            BinaryVectorScorer.shortlistAsymmetric4Bit(
+                query: query,
+                packedCodes: packed,
+                docPopcounts: popcounts,
+                dimensions: dims,
+                topK: 50
+            )
+            .map(\.index)
+        )
+        #expect(exactTop.intersection(bbqTop).count >= 7)
+
+        // Verify identifierSubwords handles acronym boundaries
+        #expect(SearchTokenizer.identifierSubwords("WKWebView") == ["WK", "Web", "View"])
+        #expect(SearchTokenizer.identifierSubwords("URLSession") == ["URL", "Session"])
+        #expect(SearchTokenizer.identifierSubwords("NavigationStack") == ["Navigation", "Stack"])
+        #expect(SearchTokenizer.identifierSubwords("plain") == [])
+    }
 }

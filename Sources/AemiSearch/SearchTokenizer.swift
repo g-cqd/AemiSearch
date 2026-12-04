@@ -43,6 +43,35 @@ public enum SearchTokenizer {
         return words
     }
 
+    /// Splits a Swift/ObjC/general identifier into CamelCase & acronym-boundary parts
+    /// (`NavigationStack` → `["Navigation", "Stack"]`, `WKWebView` → `["WK", "Web", "View"]`,
+    /// `URLSession` → `["URL", "Session"]`). Returns empty when the token does not split into ≥ 2 parts.
+    public static func identifierSubwords(_ token: String) -> [String] {
+        let scalars = Array(token.unicodeScalars)
+        guard scalars.count >= 2 else { return [] }
+        var parts: [String] = []
+        var current = String.UnicodeScalarView()
+        for idx in scalars.indices {
+            let cur = scalars[idx]
+            let isUpper = cur.value >= 0x41 && cur.value <= 0x5A
+            if idx > 0, !current.isEmpty, isUpper {
+                let prev = scalars[idx - 1].value
+                let prevLowerOrDigit = (prev >= 0x61 && prev <= 0x7A) || (prev >= 0x30 && prev <= 0x39)
+                let nextIsLower =
+                    idx + 1 < scalars.count
+                    && scalars[idx + 1].value >= 0x61 && scalars[idx + 1].value <= 0x7A
+                let acronymBoundary = (prev >= 0x41 && prev <= 0x5A) && nextIsLower
+                if prevLowerOrDigit || acronymBoundary {
+                    parts.append(String(current))
+                    current = String.UnicodeScalarView()
+                }
+            }
+            current.append(cur)
+        }
+        if !current.isEmpty { parts.append(String(current)) }
+        return parts.count > 1 ? parts : []
+    }
+
     @inline(__always)
     static func isWordByte(_ byte: UInt8) -> Bool {
         byte >= 0x80 || (byte >= 0x30 && byte <= 0x39) || (byte | 0x20 >= 0x61 && byte | 0x20 <= 0x7A) || byte == 0x5F

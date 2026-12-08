@@ -46,6 +46,24 @@ struct SearchIndexTests {
         #expect(index.search(SearchQuery("resolvd", expands: false)).isEmpty)
     }
 
+    /// A typo in the middle of a word breaks up to three of its trigrams per edit: a letter added, changed or swapped there must
+    /// still find the word (ask's skill search, 2026-12-08: only an edit near an end was found).
+    @Test(arguments: ["deplyment", "deployxment", "deploymant", "deplyoment", "dpeloyment"])
+    func `a word one or two edits away in its middle is found`(_ typo: String) {
+        let index = SearchIndex()
+        index.add(SearchDocument(text: "deployment"))
+        index.add(SearchDocument(text: "unrelated"))
+        #expect(index.search(SearchQuery(typo)).map(\.document) == [0], "\(typo)")
+    }
+
+    @Test func `a short word still finds only what is one edit away`() {
+        let index = SearchIndex()
+        index.add(SearchDocument(text: "cache"))
+        index.add(SearchDocument(text: "match"))
+        #expect(index.search(SearchQuery("cachx")).map(\.document) == [0])
+        #expect(index.search(SearchQuery("xyz")).isEmpty)
+    }
+
     @Test func `fields and times filter, and the limit holds`() {
         let index = index()
         #expect(index.search(SearchQuery("headers", fields: ["kind": "tool"])).isEmpty)

@@ -103,6 +103,96 @@ extension TurboQuantIndex {
         }
     }
 
+    func scorePairSMMLA(
+        qRot0: [Float],
+        qRot1: [Float],
+        mask: [UInt64]?,
+        out0: inout [Float],
+        out1: inout [Float],
+        backend: AemiKernels.Backend
+    ) {
+        let p0 = quantizeSMMLAQuery(qRot0)
+        let p1 = quantizeSMMLAQuery(qRot1)
+        blockedCodes.withUnsafeBufferPointer { bp in
+            vectorScales.withUnsafeBufferPointer { vp in
+                codebook.centroidsInt8.withUnsafeBufferPointer { cp in
+                    p0.even.withUnsafeBufferPointer { e0 in
+                        p0.odd.withUnsafeBufferPointer { o0 in
+                            p1.even.withUnsafeBufferPointer { e1 in
+                                p1.odd.withUnsafeBufferPointer { o1 in
+                                    out0.withUnsafeMutableBufferPointer { dst0 in
+                                        out1.withUnsafeMutableBufferPointer { dst1 in
+                                            let q0 = unsafe AemiKernels.TurboQuantSMMLAQuery(
+                                                centroidsInt8: cp.baseAddress!,
+                                                queryEvenInt8: e0.baseAddress!,
+                                                queryOddInt8: o0.baseAddress!,
+                                                queryScale: p0.scale
+                                            )
+                                            let q1 = unsafe AemiKernels.TurboQuantSMMLAQuery(
+                                                centroidsInt8: cp.baseAddress!,
+                                                queryEvenInt8: e1.baseAddress!,
+                                                queryOddInt8: o1.baseAddress!,
+                                                queryScale: p1.scale
+                                            )
+                                            if let mask {
+                                                mask.withUnsafeBufferPointer { mp in
+                                                    let corpus = unsafe AemiKernels.TurboQuantCorpus(
+                                                        blockedCodes: bp.baseAddress!,
+                                                        vectorScales: vp.baseAddress!,
+                                                        groupCount: groupCount,
+                                                        vectorCount: count,
+                                                        mask: mp.baseAddress!
+                                                    )
+                                                    unsafe AemiKernels.turboQuantScoreU4SMMLABatch2(
+                                                        corpus: corpus,
+                                                        query0: q0,
+                                                        query1: q1,
+                                                        out0: dst0.baseAddress!,
+                                                        out1: dst1.baseAddress!,
+                                                        backend: backend
+                                                    )
+                                                }
+                                            } else {
+                                                let corpus = unsafe AemiKernels.TurboQuantCorpus(
+                                                    blockedCodes: bp.baseAddress!,
+                                                    vectorScales: vp.baseAddress!,
+                                                    groupCount: groupCount,
+                                                    vectorCount: count
+                                                )
+                                                unsafe AemiKernels.turboQuantScoreU4SMMLABatch2(
+                                                    corpus: corpus,
+                                                    query0: q0,
+                                                    query1: q1,
+                                                    out0: dst0.baseAddress!,
+                                                    out1: dst1.baseAddress!,
+                                                    backend: backend
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func quantizeSMMLAQuery(_ qRot: [Float]) -> (even: [Int8], odd: [Int8], scale: Float) {
+        var maxAbs: Float = 0
+        for x in qRot { maxAbs = max(maxAbs, abs(x)) }
+        let qStep = max(maxAbs / 127.0, 1e-12)
+        let invQ = 1.0 / qStep
+        var qEven = [Int8](repeating: 0, count: groupCount)
+        var qOdd = [Int8](repeating: 0, count: groupCount)
+        for g in 0 ..< groupCount {
+            qEven[g] = Int8(max(-127, min(127, Int((qRot[g * 2] * invQ).rounded()))))
+            qOdd[g] = Int8(max(-127, min(127, Int((qRot[g * 2 + 1] * invQ).rounded()))))
+        }
+        return (qEven, qOdd, qStep * codebook.centroidInt8Scale)
+    }
+
     func scoreAllU4LUT(
         qRot: [Float],
         mask: [UInt64]?,

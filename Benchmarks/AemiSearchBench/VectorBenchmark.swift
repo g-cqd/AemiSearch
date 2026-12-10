@@ -133,6 +133,31 @@ enum VectorBenchmark {
             gtK: gtSets,
             k: k
         )
+        let tq4Compact = try TurboQuantIndex.build(
+            vectors: corpus,
+            bitWidth: 4,
+            centered: true,
+            preferSMMLA: true,
+            includeSignPlane: false
+        )
+        var batchHits: [[VectorSearchHit]] = []
+        let batchDt = clock.measure {
+            batchHits = (try? tq4Compact.searchBatch(queries: queryVecs, topK: k, mode: .full(rescoreFactor: 4))) ?? []
+        }
+        let batchPerQ = ms(batchDt) / Double(nq)
+        var bR1 = 0.0
+        var bR10 = 0.0
+        for (qi, hits) in batchHits.enumerated() {
+            if hits.first.map({ Int($0.id) }) == gtTop1[qi] { bR1 += 1 }
+            bR10 += Double(Set(hits.map { Int($0.id) }).intersection(gtSets[qi]).count) / Double(k)
+        }
+        reportRow(
+            "TQ 4-bit SMMLA batch2 (no-sign)",
+            bytes: tq4Compact.memoryBytes,
+            times: [batchPerQ],
+            r1: bR1 / Double(nq),
+            r10: bR10 / Double(nq)
+        )
         try benchTQ(
             "TQ 4-bit NEON LUT (seq, full)",
             idx: tq4LUT,

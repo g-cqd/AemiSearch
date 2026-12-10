@@ -45,6 +45,8 @@ public struct TurboQuantIndex: Sendable {
     public let codebook: BetaLloydMaxCodebook
     /// `true` when 4-bit codes are stored in ARMv8.6 `i8mm` `vm8` layout.
     public let usesVM8Layout: Bool
+    /// `true` when the 1-bit MSB sign plane is maintained for `.staged` search (`false` saves ~20% RAM at 4-bit).
+    public let hasSignPlane: Bool
     /// Optional corpus centroid subtracted prior to rotation/quantization (`nil` in uncentered online mode).
     public let centroid: [Float]?
     let centroidNormSquared: Float
@@ -85,7 +87,8 @@ public struct TurboQuantIndex: Sendable {
         bitWidth: Int = 4,
         centroid: [Float]? = nil,
         seed: UInt64 = BlockHadamardRotation.defaultSeed,
-        preferSMMLA: Bool = true
+        preferSMMLA: Bool = true,
+        includeSignPlane: Bool = true
     ) throws(VectorQuantError) {
         guard bitWidth == 2 || bitWidth == 4 else { throw .unsupportedBitWidth(bitWidth) }
         if let c = centroid, c.count != dimension {
@@ -102,6 +105,7 @@ public struct TurboQuantIndex: Sendable {
         self.groupCount = (bitWidth == 4) ? (dimension / 2) : (dimension / 4)
         self.signByteWidth = dimension / 8
         self.usesVM8Layout = preferSMMLA && bitWidth == 4 && (self.groupCount % 8 == 0) && AemiKernels.hasI8MM
+        self.hasSignPlane = includeSignPlane
     }
 
     /// Builds a populated index from `vectors` (`count` vectors of length `dimension`), computing the corpus
@@ -112,7 +116,8 @@ public struct TurboQuantIndex: Sendable {
         bitWidth: Int = 4,
         centered: Bool = true,
         seed: UInt64 = BlockHadamardRotation.defaultSeed,
-        preferSMMLA: Bool = true
+        preferSMMLA: Bool = true,
+        includeSignPlane: Bool = true
     ) throws(VectorQuantError) -> TurboQuantIndex {
         guard let first = vectors.first else { throw .invalidSampleCount(0) }
         let dim = first.count
@@ -135,7 +140,8 @@ public struct TurboQuantIndex: Sendable {
             bitWidth: bitWidth,
             centroid: centroid,
             seed: seed,
-            preferSMMLA: preferSMMLA
+            preferSMMLA: preferSMMLA,
+            includeSignPlane: includeSignPlane
         )
         index.reserveCapacity(vectors.count)
         for (i, v) in vectors.enumerated() {
@@ -148,8 +154,10 @@ public struct TurboQuantIndex: Sendable {
     public mutating func reserveCapacity(_ capacity: Int) {
         let blocks = (capacity + Self.blockVectors - 1) / Self.blockVectors
         blockedCodes.reserveCapacity(blocks * groupCount * Self.blockVectors)
-        signCorpus.reserveCapacity(capacity * signByteWidth)
-        signPopcounts.reserveCapacity(capacity)
+        if hasSignPlane {
+            signCorpus.reserveCapacity(capacity * signByteWidth)
+            signPopcounts.reserveCapacity(capacity)
+        }
         vectorScales.reserveCapacity(capacity)
         dotCentroid.reserveCapacity(capacity)
         externalIDs.reserveCapacity(capacity)
@@ -191,18 +199,22 @@ public struct TurboQuantIndex: Sendable {
             idToSlot[movedID] = slot
             vectorScales[slot] = vectorScales[last]
             dotCentroid[slot] = dotCentroid[last]
-            signPopcounts[slot] = signPopcounts[last]
-            let srcSign = last * signByteWidth
-            let dstSign = slot * signByteWidth
-            for i in 0 ..< signByteWidth { signCorpus[dstSign + i] = signCorpus[srcSign + i] }
+            if hasSignPlane {
+                signPopcounts[slot] = signPopcounts[last]
+                let srcSign = last * signByteWidth
+                let dstSign = slot * signByteWidth
+                for i in 0 ..< signByteWidth { signCorpus[dstSign + i] = signCorpus[srcSign + i] }
+            }
             moveCodeLane(from: last, to: slot)
         }
         zeroCodeLane(at: last)
         externalIDs.removeLast()
         vectorScales.removeLast()
         dotCentroid.removeLast()
-        signPopcounts.removeLast()
-        signCorpus.removeLast(signByteWidth)
+        if hasSignPlane {
+            signPopcounts.removeLast()
+            signCorpus.removeLast(signByteWidth)
+        }
         let neededBlocks = (count + Self.blockVectors - 1) / Self.blockVectors
         let neededBytes = neededBlocks * groupCount * Self.blockVectors
         if blockedCodes.count > neededBytes {
@@ -246,7 +258,9 @@ public struct TurboQuantIndex: Sendable {
         if blockedCodes.count < neededBytes {
             blockedCodes.append(contentsOf: repeatElement(0, count: neededBytes - blockedCodes.count))
         }
-        signCorpus.append(contentsOf: repeatElement(0, count: signByteWidth))
+        if hasSignPlane {
+            signCorpus.append(contentsOf: repeatElement(0, count: signByteWidth))
+        }
 
         var vecScale: Float = 0
         var signOnes: UInt16 = 0
@@ -261,7 +275,7 @@ public struct TurboQuantIndex: Sendable {
                 let code = codebook.encodeScalar(u)
                 codes[i] = UInt8(code)
                 align += u * cents[code]
-                if u >= 0 {
+                if hasSignPlane, u >= 0 {
                     signCorpus[signBase + (i >> 3)] |= UInt8(1 << (i & 7))
                     signOnes &+= 1
                 }
@@ -271,7 +285,7 @@ public struct TurboQuantIndex: Sendable {
         }
         vectorScales.append(vecScale)
         dotCentroid.append(dc)
-        signPopcounts.append(signOnes)
+        if hasSignPlane { signPopcounts.append(signOnes) }
         externalIDs.append(id)
         idToSlot[id] = slot
     }

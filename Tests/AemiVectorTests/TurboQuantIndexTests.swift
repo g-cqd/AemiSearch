@@ -147,4 +147,33 @@ struct TurboQuantIndexTests {
         #expect(nRead == bytes.count)
         #expect(readBack == bytes)
     }
+
+    @Test func `searchBatch SMMLA matches single-query search bit-for-bit and includeSignPlane=false saves RAM`() throws
+    {
+        let dim = 128
+        let corpus = Self.makeAnisotropic(count: 150, dim: dim, seed: 0xDD44_0001)
+        let queries = Self.makeAnisotropic(count: 7, dim: dim, seed: 0xDD44_0002)
+        let withSign = try TurboQuantIndex.build(vectors: corpus, bitWidth: 4, centered: true, includeSignPlane: true)
+        let noSign = try TurboQuantIndex.build(vectors: corpus, bitWidth: 4, centered: true, includeSignPlane: false)
+
+        // Omitting the 1-bit sign plane saves ~20% RAM on 4-bit indexes and survives snapshot roundtrip.
+        #expect(noSign.memoryBytes < withSign.memoryBytes)
+        let restored = try TurboQuantIndex(serialized: noSign.serialized())
+        #expect(!restored.hasSignPlane)
+        #expect(restored.memoryBytes == noSign.memoryBytes)
+
+        // searchBatch (odd count = 3 pairs + 1 tail) matches single-query search bit-for-bit!
+        let batch = try restored.searchBatch(queries: queries, topK: 8, mode: .full(rescoreFactor: 4))
+        let batchScalar = try restored.searchBatch(
+            queries: queries,
+            topK: 8,
+            mode: .full(rescoreFactor: 4),
+            backend: .scalar
+        )
+        #expect(batch == batchScalar)
+        for (i, q) in queries.enumerated() {
+            let single = try withSign.search(query: q, topK: 8, mode: .full(rescoreFactor: 4))
+            #expect(batch[i] == single)
+        }
+    }
 }

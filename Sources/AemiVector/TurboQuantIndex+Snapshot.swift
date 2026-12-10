@@ -11,6 +11,7 @@ extension TurboQuantIndex {
     private static let snapshotVersion: UInt32 = 1
     private static let snapshotHeaderBytes = 32
     private static let snapshotFlagCentered: UInt32 = 1
+    private static let snapshotFlagNoSignPlane: UInt32 = 2
 
     private struct SnapshotHeader {
         let dim: Int
@@ -18,6 +19,7 @@ extension TurboQuantIndex {
         let count: Int
         let seed: UInt64
         let isCentered: Bool
+        let hasSignPlane: Bool
         let groups: Int
         let signWidth: Int
         let blocks: Int
@@ -50,7 +52,9 @@ extension TurboQuantIndex {
         Self.appendUInt32(&out, Self.snapshotVersion)
         Self.appendUInt32(&out, UInt32(dimension))
         Self.appendUInt32(&out, UInt32(bitWidth))
-        Self.appendUInt32(&out, isCentered ? Self.snapshotFlagCentered : 0)
+        let flags: UInt32 =
+            (isCentered ? Self.snapshotFlagCentered : 0) | (hasSignPlane ? 0 : Self.snapshotFlagNoSignPlane)
+        Self.appendUInt32(&out, flags)
         Self.appendUInt32(&out, UInt32(count))
         Self.appendUInt64(&out, rotation.seed)
         if let c = centroid {
@@ -87,7 +91,8 @@ extension TurboQuantIndex {
             bitWidth: header.bits,
             centroid: loadedCentroid,
             seed: header.seed,
-            preferSMMLA: preferSMMLA
+            preferSMMLA: preferSMMLA,
+            includeSignPlane: header.hasSignPlane
         )
 
         let n = header.count
@@ -109,18 +114,20 @@ extension TurboQuantIndex {
             ? Self.readFloatArray(bytes, count: n, cursor: &cursor)
             : [Float](repeating: 0, count: n)
 
-        self.signCorpus = Array(bytes[cursor ..< (cursor + header.signBytes)])
-        cursor += header.signBytes
-        self.signPopcounts = [UInt16](repeating: 0, count: n)
-        if n > 0 {
-            self.signCorpus.withUnsafeBufferPointer { sp in
-                self.signPopcounts.withUnsafeMutableBufferPointer { pp in
-                    unsafe AemiKernels.rowPopcount(
-                        corpus: sp.baseAddress!,
-                        width: header.signWidth,
-                        count: n,
-                        into: pp.baseAddress!
-                    )
+        if header.hasSignPlane {
+            self.signCorpus = Array(bytes[cursor ..< (cursor + header.signBytes)])
+            cursor += header.signBytes
+            self.signPopcounts = [UInt16](repeating: 0, count: n)
+            if n > 0 {
+                self.signCorpus.withUnsafeBufferPointer { sp in
+                    self.signPopcounts.withUnsafeMutableBufferPointer { pp in
+                        unsafe AemiKernels.rowPopcount(
+                            corpus: sp.baseAddress!,
+                            width: header.signWidth,
+                            count: n,
+                            into: pp.baseAddress!
+                        )
+                    }
                 }
             }
         }
@@ -190,19 +197,21 @@ extension TurboQuantIndex {
 
         guard magic == snapshotMagic else { throw .corruptedSnapshot("invalid magic") }
         guard version == snapshotVersion else { throw .corruptedSnapshot("unsupported version \(version)") }
-        guard (flags & ~snapshotFlagCentered) == 0 else { throw .corruptedSnapshot("unknown flags") }
+        let knownFlags = snapshotFlagCentered | snapshotFlagNoSignPlane
+        guard (flags & ~knownFlags) == 0 else { throw .corruptedSnapshot("unknown flags") }
         guard dim >= 8, dim <= BlockHadamardRotation.maxDimension, dim % 8 == 0 else {
             throw .invalidDimension(dim)
         }
         guard bits == 2 || bits == 4 else { throw .unsupportedBitWidth(bits) }
 
         let isCentered = (flags & snapshotFlagCentered) != 0
+        let hasSignPlane = (flags & snapshotFlagNoSignPlane) == 0
         let groups = (bits == 4) ? (dim / 2) : (dim / 4)
         let signW = dim / 8
         let blocks = (n + blockVectors - 1) / blockVectors
 
         let (codeBytes, ov1) = blocks.multipliedReportingOverflow(by: groups * blockVectors)
-        let (signBytes, ov2) = n.multipliedReportingOverflow(by: signW)
+        let (signBytes, ov2) = hasSignPlane ? n.multipliedReportingOverflow(by: signW) : (0, false)
         let (metaBytes, ov3) = n.multipliedReportingOverflow(by: 8 + 4 + (isCentered ? 4 : 0))
         let centroidBytes = isCentered ? dim * 4 : 0
         guard !ov1, !ov2, !ov3 else { throw .corruptedSnapshot("size overflow") }
@@ -216,6 +225,7 @@ extension TurboQuantIndex {
             count: n,
             seed: seed,
             isCentered: isCentered,
+            hasSignPlane: hasSignPlane,
             groups: groups,
             signWidth: signW,
             blocks: blocks,

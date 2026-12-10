@@ -53,6 +53,16 @@ extension TurboQuantIndex {
                     backend: backend
                 )
             case .staged(let shortlistFactor):
+                guard hasSignPlane else {
+                    return searchFull(
+                        qRot: qRot,
+                        qShift: qShift,
+                        topK: topK,
+                        rescoreFactor: 4,
+                        mask: resolvedMask,
+                        backend: backend
+                    )
+                }
                 return searchStaged(
                     qRot: qRot,
                     qShift: qShift,
@@ -62,6 +72,94 @@ extension TurboQuantIndex {
                     backend: backend
                 )
         }
+    }
+
+    /// Searches a batch of `queries` against the index. On ARMv8.6 `i8mm` 4-bit indexes in `.full` mode,
+    /// scores query pairs `(2i, 2i+1)` in one memory sweep via `AemiKernels.turboQuantScoreU4SMMLABatch2`.
+    public func searchBatch(
+        queries: [[Float]],
+        topK: Int,
+        mode: TurboQuantSearchMode = .full(),
+        allowMask: [UInt64]? = nil,
+        allowIDs: [UInt64]? = nil,
+        backend: ExecutionBackend = .fastest
+    ) throws(VectorQuantError) -> [[VectorSearchHit]] {
+        for q in queries where q.count != dimension {
+            throw .dimensionMismatch(expected: dimension, actual: q.count)
+        }
+        guard !queries.isEmpty else { return [] }
+        guard count > 0, topK > 0 else { return Array(repeating: [], count: queries.count) }
+
+        let resolvedMask = resolveMask(allowMask: allowMask, allowIDs: allowIDs)
+        if let resolvedMask, resolvedMask.allSatisfy({ $0 == 0 }) {
+            return Array(repeating: [], count: queries.count)
+        }
+
+        guard usesVM8Layout, case .full(let rescoreFactor) = mode, queries.count >= 2 else {
+            var results: [[VectorSearchHit]] = []
+            results.reserveCapacity(queries.count)
+            for q in queries {
+                results.append(
+                    try search(query: q, topK: topK, mode: mode, allowMask: resolvedMask, backend: backend)
+                )
+            }
+            return results
+        }
+
+        let kb: AemiKernels.Backend = (backend == .scalar) ? .scalar : .fastest
+        let isCentered = centroid != nil
+        var results: [[VectorSearchHit]] = []
+        results.reserveCapacity(queries.count)
+        var scores0 = [Float](repeating: -.infinity, count: count)
+        var scores1 = [Float](repeating: -.infinity, count: count)
+
+        var idx = 0
+        while idx + 1 < queries.count {
+            let p0 = prepareQuery(queries[idx], backend: backend)
+            let p1 = prepareQuery(queries[idx + 1], backend: backend)
+            scorePairSMMLA(
+                qRot0: p0.qRot,
+                qRot1: p1.qRot,
+                mask: resolvedMask,
+                out0: &scores0,
+                out1: &scores1,
+                backend: kb
+            )
+            if isCentered {
+                for v in 0 ..< count {
+                    if scores0[v].isFinite { scores0[v] += dotCentroid[v] + p0.qShift }
+                    if scores1[v].isFinite { scores1[v] += dotCentroid[v] + p1.qShift }
+                }
+            }
+            results.append(
+                finishFullScores(scores0, qRot: p0.qRot, qShift: p0.qShift, topK: topK, rescoreFactor: rescoreFactor)
+            )
+            results.append(
+                finishFullScores(scores1, qRot: p1.qRot, qShift: p1.qShift, topK: topK, rescoreFactor: rescoreFactor)
+            )
+            idx += 2
+        }
+        if idx < queries.count {
+            results.append(
+                try search(query: queries[idx], topK: topK, mode: mode, allowMask: resolvedMask, backend: backend)
+            )
+        }
+        return results
+    }
+
+    private func finishFullScores(
+        _ scores: [Float],
+        qRot: [Float],
+        qShift: Float,
+        topK: Int,
+        rescoreFactor: Int
+    ) -> [VectorSearchHit] {
+        let shortlistCap = max(topK, rescoreFactor > 0 ? min(count, max(topK * rescoreFactor, 32)) : topK)
+        let shortlisted = selectTopSlots(scores: scores, limit: shortlistCap)
+        if rescoreFactor <= 0 || shortlisted.isEmpty {
+            return shortlisted.prefix(topK).map { VectorSearchHit(id: externalIDs[$0.slot], score: $0.score) }
+        }
+        return rescoreSlots(shortlisted.map(\.slot), qRot: qRot, qShift: qShift, topK: topK)
     }
 
     private func resolveMask(allowMask: [UInt64]?, allowIDs: [UInt64]?) -> [UInt64]? {

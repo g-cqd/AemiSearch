@@ -1,0 +1,239 @@
+internal import AemiKernel
+internal import AemiKernels
+
+#if canImport(Darwin)
+    internal import Darwin
+#elseif canImport(Glibc)
+    internal import Glibc
+#endif
+
+extension TurboQuantIndex {
+    struct QueryBitPlanes4 {
+        let planes: [UInt8]
+        let qMin: Float
+        let delta: Float
+        let qSum: Float
+    }
+
+    struct LUTScoreInput {
+        let luts: [UInt8]
+        let scale: Float
+        let bias: Float
+        let is4Bit: Bool
+    }
+
+    /// Searches for the `topK` highest inner-product matches to `query`.
+    public func search(
+        query: [Float],
+        topK: Int,
+        mode: TurboQuantSearchMode = .full(),
+        allowMask: [UInt64]? = nil,
+        allowIDs: [UInt64]? = nil,
+        backend: ExecutionBackend = .fastest
+    ) throws(VectorQuantError) -> [VectorSearchHit] {
+        guard query.count == dimension else {
+            throw .dimensionMismatch(expected: dimension, actual: query.count)
+        }
+        guard count > 0, topK > 0 else { return [] }
+
+        let resolvedMask = resolveMask(allowMask: allowMask, allowIDs: allowIDs)
+        if let resolvedMask, resolvedMask.allSatisfy({ $0 == 0 }) {
+            return []
+        }
+
+        let (qRot, qShift) = prepareQuery(query, backend: backend)
+        switch mode {
+            case .full(let rescoreFactor):
+                return searchFull(
+                    qRot: qRot,
+                    qShift: qShift,
+                    topK: topK,
+                    rescoreFactor: rescoreFactor,
+                    mask: resolvedMask,
+                    backend: backend
+                )
+            case .staged(let shortlistFactor):
+                return searchStaged(
+                    qRot: qRot,
+                    qShift: qShift,
+                    topK: topK,
+                    shortlistFactor: shortlistFactor,
+                    mask: resolvedMask,
+                    backend: backend
+                )
+        }
+    }
+
+    private func resolveMask(allowMask: [UInt64]?, allowIDs: [UInt64]?) -> [UInt64]? {
+        let wordCount = (count + 63) >> 6
+        if let allowMask {
+            if allowMask.count >= wordCount { return allowMask }
+            return allowMask + repeatElement(0, count: wordCount - allowMask.count)
+        }
+        guard let allowIDs else { return nil }
+        var bits = [UInt64](repeating: 0, count: wordCount)
+        for id in allowIDs {
+            if let slot = idToSlot[id] {
+                bits[slot >> 6] |= UInt64(1) << UInt64(slot & 63)
+            }
+        }
+        return bits
+    }
+
+    private func prepareQuery(_ query: [Float], backend: ExecutionBackend) -> (qRot: [Float], qShift: Float) {
+        let d = dimension
+        var qVec = [Float](repeating: 0, count: d)
+        let qShift: Float
+        if let c = centroid {
+            var qDotC: Float = 0
+            for i in 0 ..< d {
+                let v = query[i]
+                qDotC += v * c[i]
+                qVec[i] = v - c[i]
+            }
+            qShift = qDotC - centroidNormSquared
+        } else {
+            qVec = query
+            qShift = 0
+        }
+        var qRot = [Float](repeating: 0, count: d)
+        var scratch = [Float](repeating: 0, count: d)
+        rotation.applyScaled(from: qVec, scale: 1.0, into: &qRot, scratch: &scratch, backend: backend)
+        return (qRot, qShift)
+    }
+
+    private func searchFull(
+        qRot: [Float],
+        qShift: Float,
+        topK: Int,
+        rescoreFactor: Int,
+        mask: [UInt64]?,
+        backend: ExecutionBackend
+    ) -> [VectorSearchHit] {
+        var scores = [Float](repeating: -.infinity, count: count)
+        let kb: AemiKernels.Backend = (backend == .scalar) ? .scalar : .fastest
+
+        if usesVM8Layout {
+            scoreAllSMMLA(qRot: qRot, mask: mask, into: &scores, backend: kb)
+        } else if bitWidth == 4 {
+            scoreAllU4LUT(qRot: qRot, mask: mask, into: &scores, backend: kb)
+        } else {
+            scoreAllU2LUT(qRot: qRot, mask: mask, into: &scores, backend: kb)
+        }
+
+        if centroid != nil {
+            for v in 0 ..< count where scores[v].isFinite {
+                scores[v] += dotCentroid[v] + qShift
+            }
+        }
+
+        let shortlistCap = max(topK, rescoreFactor > 0 ? min(count, max(topK * rescoreFactor, 32)) : topK)
+        let shortlisted = selectTopSlots(scores: scores, limit: shortlistCap)
+        if rescoreFactor <= 0 || shortlisted.isEmpty {
+            return shortlisted.prefix(topK).map { VectorSearchHit(id: externalIDs[$0.slot], score: $0.score) }
+        }
+        return rescoreSlots(shortlisted.map(\.slot), qRot: qRot, qShift: qShift, topK: topK)
+    }
+
+    private func searchStaged(
+        qRot: [Float],
+        qShift: Float,
+        topK: Int,
+        shortlistFactor: Int,
+        mask: [UInt64]?,
+        backend: ExecutionBackend
+    ) -> [VectorSearchHit] {
+        let kb: AemiKernels.Backend = (backend == .scalar) ? .scalar : .fastest
+        let qNorm = VectorMath.l2NormSquared(qRot).squareRoot()
+        if qNorm <= 1e-12 {
+            var scores = [Float](repeating: -.infinity, count: count)
+            for v in 0 ..< count where slotAllowed(v, mask: mask) {
+                scores[v] = (centroid != nil) ? (dotCentroid[v] + qShift) : 0
+            }
+            return selectTopSlots(scores: scores, limit: topK)
+                .map { VectorSearchHit(id: externalIDs[$0.slot], score: $0.score) }
+        }
+
+        let qPlanes = buildQueryBitPlanes4(qRot: qRot, invNorm: 1.0 / qNorm)
+        var rawDots = [UInt32](repeating: 0, count: count)
+        scanSign1(planes: qPlanes.planes, mask: mask, into: &rawDots, backend: kb)
+
+        let invSqrtD = 1.0 / Float(dimension).squareRoot()
+        let qBarLinearSum = Float(dimension) * qPlanes.qMin + qPlanes.delta * qPlanes.qSum
+        let isCentered = centroid != nil
+        var approx = [Float](repeating: -.infinity, count: count)
+        for v in 0 ..< count where slotAllowed(v, mask: mask) {
+            let dotOne = qPlanes.qMin * Float(signPopcounts[v]) + qPlanes.delta * Float(rawDots[v])
+            let signDot = (2.0 * dotOne - qBarLinearSum) * invSqrtD
+            var est = signDot * qNorm * vectorScales[v]
+            if isCentered { est += dotCentroid[v] + qShift }
+            approx[v] = est
+        }
+
+        let shortlistCap = min(count, max(topK * max(shortlistFactor, 2), 64))
+        let candidates = selectTopSlots(scores: approx, limit: shortlistCap).map(\.slot)
+        return rescoreSlots(candidates, qRot: qRot, qShift: qShift, topK: topK)
+    }
+
+    private func buildQueryBitPlanes4(qRot: [Float], invNorm: Float) -> QueryBitPlanes4 {
+        var qMin = Float.infinity
+        var qMax = -Float.infinity
+        var scaled = [Float](repeating: 0, count: dimension)
+        for i in 0 ..< dimension {
+            let v = qRot[i] * invNorm
+            scaled[i] = v
+            qMin = min(qMin, v)
+            qMax = max(qMax, v)
+        }
+        let delta = max((qMax - qMin) / 15.0, 1e-12)
+        let invDelta = 1.0 / delta
+        var planes = [UInt8](repeating: 0, count: 4 * signByteWidth)
+        var qSum: Float = 0
+        for i in 0 ..< dimension {
+            let q = max(0, min(15, Int(((scaled[i] - qMin) * invDelta).rounded())))
+            qSum += Float(q)
+            let byteIdx = i >> 3
+            let bit = UInt8(1 << (i & 7))
+            if (q & 1) != 0 { planes[0 * signByteWidth + byteIdx] |= bit }
+            if (q & 2) != 0 { planes[1 * signByteWidth + byteIdx] |= bit }
+            if (q & 4) != 0 { planes[2 * signByteWidth + byteIdx] |= bit }
+            if (q & 8) != 0 { planes[3 * signByteWidth + byteIdx] |= bit }
+        }
+        return QueryBitPlanes4(planes: planes, qMin: qMin, delta: delta, qSum: qSum)
+    }
+
+    private func selectTopSlots(scores: [Float], limit: Int) -> [(slot: Int, score: Float)] {
+        guard limit > 0 else { return [] }
+        let cap = min(limit, scores.count)
+        var best: [(slot: Int, score: Float)] = []
+        best.reserveCapacity(cap * 2)
+        var threshold = -Float.infinity
+        for v in 0 ..< scores.count {
+            let s = scores[v]
+            guard s.isFinite else { continue }
+            if best.count < cap || s > threshold
+                || (s == threshold && externalIDs[v] < externalIDs[best[cap - 1].slot])
+            {
+                best.append((v, s))
+                if best.count >= cap * 2 {
+                    best.sort { a, b in
+                        a.score != b.score ? a.score > b.score : externalIDs[a.slot] < externalIDs[b.slot]
+                    }
+                    best.removeLast(best.count - cap)
+                    threshold = best[cap - 1].score
+                }
+            }
+        }
+        best.sort { a, b in
+            a.score != b.score ? a.score > b.score : externalIDs[a.slot] < externalIDs[b.slot]
+        }
+        if best.count > cap { best.removeLast(best.count - cap) }
+        return best
+    }
+
+    @inline(__always)
+    private func slotAllowed(_ slot: Int, mask: [UInt64]?) -> Bool {
+        guard let mask else { return true }
+        return ((mask[slot >> 6] >> UInt64(slot & 63)) & 1) != 0
+    }
+}

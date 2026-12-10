@@ -1,11 +1,15 @@
 import AemiSearch
 import Foundation
 
-// AEMISEARCH_DEV=1 swift run -c release AemiSearchBench CORPUS [QUERY...]: one document per line of CORPUS (`\n` written as `\\n`);
-// prints the time to index it, the snapshot's size and the time to read it back, and each query's time and top hit.
-let arguments = CommandLine.arguments.dropFirst()
+// AEMISEARCH_DEV=1 swift run -c release AemiSearchBench --vector
+// or: AEMISEARCH_DEV=1 swift run -c release AemiSearchBench CORPUS [QUERY...]
+let arguments = Array(CommandLine.arguments.dropFirst())
+if arguments.first == "--vector" {
+    try VectorBenchmark.runAll()
+    exit(0)
+}
 guard let path = arguments.first, let data = FileManager.default.contents(atPath: path) else {
-    print("usage: AemiSearchBench CORPUS [QUERY...]")
+    print("usage: AemiSearchBench --vector | AemiSearchBench CORPUS [QUERY...]")
     exit(2)
 }
 let clock = ContinuousClock()

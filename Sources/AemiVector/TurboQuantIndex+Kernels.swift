@@ -1,6 +1,44 @@
 internal import AemiKernels
 
 extension TurboQuantIndex {
+    func scanSign1Slice(
+        planes: [UInt8],
+        start: Int,
+        rowCount: Int,
+        mask: [UInt64]?,
+        into rawDots: inout [UInt32],
+        backend: AemiKernels.Backend
+    ) {
+        planes.withUnsafeBufferPointer { qp in
+            signCorpus.withUnsafeBufferPointer { sp in
+                rawDots.withUnsafeMutableBufferPointer { op in
+                    let corpusPtr = unsafe sp.baseAddress! + start * signByteWidth
+                    if let mask {
+                        mask.withUnsafeBufferPointer { mp in
+                            unsafe AemiKernels.turboQuantScanSign1(
+                                queryPlanes: qp.baseAddress!,
+                                signCorpus: corpusPtr,
+                                geometry: (signByteWidth, rowCount),
+                                mask: mp.baseAddress! + (start >> 6),
+                                into: op.baseAddress!,
+                                backend: backend
+                            )
+                        }
+                    } else {
+                        unsafe AemiKernels.turboQuantScanSign1(
+                            queryPlanes: qp.baseAddress!,
+                            signCorpus: corpusPtr,
+                            geometry: (signByteWidth, rowCount),
+                            mask: nil,
+                            into: op.baseAddress!,
+                            backend: backend
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     func scanSign1(
         planes: [UInt8],
         mask: [UInt64]?,

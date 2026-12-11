@@ -6,6 +6,10 @@ internal import AemiKernels
 #elseif canImport(Glibc)
     internal import Glibc
 #endif
+#if canImport(Dispatch)
+    internal import Dispatch
+    internal import Synchronization
+#endif
 
 extension TurboQuantIndex {
     struct QueryBitPlanes4 {
@@ -253,24 +257,116 @@ extension TurboQuantIndex {
         }
 
         let qPlanes = buildQueryBitPlanes4(qRot: qRot, invNorm: 1.0 / qNorm)
-        var rawDots = [UInt32](repeating: 0, count: count)
-        scanSign1(planes: qPlanes.planes, mask: mask, into: &rawDots, backend: kb)
-
         let invSqrtD = 1.0 / Float(dimension).squareRoot()
         let qBarLinearSum = Float(dimension) * qPlanes.qMin + qPlanes.delta * qPlanes.qSum
-        let isCentered = centroid != nil
-        var approx = [Float](repeating: -.infinity, count: count)
-        for v in 0 ..< count where slotAllowed(v, mask: mask) {
-            let dotOne = qPlanes.qMin * Float(signPopcounts[v]) + qPlanes.delta * Float(rawDots[v])
-            let signDot = (2.0 * dotOne - qBarLinearSum) * invSqrtD
-            var est = signDot * qNorm * vectorScales[v]
-            if isCentered { est += dotCentroid[v] + qShift }
-            approx[v] = est
-        }
-
         let shortlistCap = min(count, max(topK * max(shortlistFactor, 2), 64))
-        let candidates = selectTopSlots(scores: approx, limit: shortlistCap).map(\.slot)
+        let scanQuery = SignScanQuery(
+            planes: qPlanes.planes,
+            qMin: qPlanes.qMin,
+            delta: qPlanes.delta,
+            qScale: qNorm * invSqrtD,
+            qBarLinearSum: qBarLinearSum,
+            qShift: qShift,
+            limit: shortlistCap,
+            mask: mask,
+            backend: kb
+        )
+        let candidates = shortlistSign1Tiled(scanQuery)
         return rescoreSlots(candidates, qRot: qRot, qShift: qShift, topK: topK)
+    }
+
+    private struct SignScanQuery: Sendable {
+        let planes: [UInt8]
+        let qMin: Float
+        let delta: Float
+        let qScale: Float
+        let qBarLinearSum: Float
+        let qShift: Float
+        let limit: Int
+        let mask: [UInt64]?
+        let backend: AemiKernels.Backend
+    }
+
+    private func shortlistSign1Tiled(_ query: SignScanQuery) -> [Int] {
+        #if canImport(Dispatch)
+            if count >= 32_768 {
+                let shardCount = min(8, max(2, count / 32_768))
+                // Align shard boundaries to 64 rows so `mask` bit-word indexing needs no shifting.
+                let blocks = (count + 63) >> 6
+                let blocksPerShard = (blocks + shardCount - 1) / shardCount
+                let buckets = Mutex<[[(slot: Int, score: Float)]]>(Array(repeating: [], count: shardCount))
+                DispatchQueue.concurrentPerform(iterations: shardCount) { shard in
+                    let start = shard * blocksPerShard * 64
+                    let end = min(count, (shard + 1) * blocksPerShard * 64)
+                    guard start < end else { return }
+                    let local = shortlistSign1Range(start: start, end: end, query: query)
+                    buckets.withLock { $0[shard] = local }
+                }
+                var merged: [(slot: Int, score: Float)] = []
+                merged.reserveCapacity(shardCount * query.limit)
+                buckets.withLock { all in
+                    for shard in all { merged.append(contentsOf: shard) }
+                }
+                merged.sort { a, b in
+                    a.score != b.score ? a.score > b.score : externalIDs[a.slot] < externalIDs[b.slot]
+                }
+                if merged.count > query.limit { merged.removeLast(merged.count - query.limit) }
+                return merged.map(\.slot)
+            }
+        #endif
+        return shortlistSign1Range(start: 0, end: count, query: query).map(\.slot)
+    }
+
+    private func shortlistSign1Range(
+        start: Int,
+        end: Int,
+        query: SignScanQuery
+    ) -> [(slot: Int, score: Float)] {
+        let tileRows = 4_096
+        let limit = query.limit
+        var tile = [UInt32](repeating: 0, count: min(tileRows, end - start))
+        var best: [(slot: Int, score: Float)] = []
+        best.reserveCapacity(limit * 2)
+        var threshold = -Float.infinity
+        let isCentered = centroid != nil
+
+        var cursor = start
+        while cursor < end {
+            let n = min(tileRows, end - cursor)
+            scanSign1Slice(
+                planes: query.planes,
+                start: cursor,
+                rowCount: n,
+                mask: query.mask,
+                into: &tile,
+                backend: query.backend
+            )
+            for local in 0 ..< n {
+                let v = cursor + local
+                if let mask = query.mask, ((mask[v >> 6] >> UInt64(v & 63)) & 1) == 0 { continue }
+                let dotOne = query.qMin * Float(signPopcounts[v]) + query.delta * Float(tile[local])
+                var est = (2.0 * dotOne - query.qBarLinearSum) * query.qScale * vectorScales[v]
+                if isCentered { est += dotCentroid[v] + query.qShift }
+                if best.count < limit || est > threshold
+                    || (est == threshold && externalIDs[v] < externalIDs[best[limit - 1].slot])
+                {
+                    best.append((v, est))
+                    if best.count >= limit * 2 {
+                        best.sort { a, b in
+                            a.score != b.score ? a.score > b.score : externalIDs[a.slot] < externalIDs[b.slot]
+                        }
+                        best.removeLast(best.count - limit)
+                        threshold = best[limit - 1].score
+                    }
+                }
+            }
+            cursor += n
+        }
+        best.sort { a, b in
+            a.score != b.score ? a.score > b.score : externalIDs[a.slot] < externalIDs[b.slot]
+        }
+        if best.count > limit { best.removeLast(best.count - limit) }
+        return best
     }
 
     private func buildQueryBitPlanes4(qRot: [Float], invNorm: Float) -> QueryBitPlanes4 {

@@ -113,7 +113,7 @@ public enum BinaryVectorScorer: Sendable {
         guard codeCount > 0 else { return [] }
 
         let cap = min(topK, codeCount)
-        // Single SIMD Hamming batch scan (`adf_hamming_scan`: NEON `vcnt`+`vpadalq_u8` / x86-64 `POPCNT`)
+        // Single SIMD Hamming batch scan (`aemi_hamming_scan`: NEON `vcnt`+`vpadalq_u8` / x86-64 `POPCNT`)
         // followed by O(N log K) `AemiKernel.BoundedTopK` selection (exact `(distance, index)` tie-break).
         var distances = [UInt32](repeating: 0, count: codeCount)
         query.withUnsafeBufferPointer { qBuf in

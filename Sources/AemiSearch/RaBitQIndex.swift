@@ -47,7 +47,7 @@ public struct RaBitQIndex: Sendable {
     private let centroid: [Float]
     /// Deterministic Rademacher diagonal signs (+1 / -1) for `P = H * D`.
     private let signs: [Float]
-    /// Packed 1-bit corpus codes (`count * byteWidth` bytes, LSB-first per byte for `adf_rabitq_scan4`).
+    /// Packed 1-bit corpus codes (`count * byteWidth` bytes, LSB-first per byte for `aemi_rabitq_scan4`).
     private let packedCodes: [UInt8]
     /// Per-vector residual norm `||x - c||_2`.
     private let residualNorms: [Float]

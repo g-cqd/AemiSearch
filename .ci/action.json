@@ -16,6 +16,9 @@
         "untyped-throws",
         "wall-clock"
       ]
+    },
+    "hygiene": {
+      "repoHygiene": true
     }
   }
 }

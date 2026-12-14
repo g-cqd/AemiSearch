@@ -39,41 +39,6 @@ extension TurboQuantIndex {
         }
     }
 
-    func scanSign1(
-        planes: [UInt8],
-        mask: [UInt64]?,
-        into rawDots: inout [UInt32],
-        backend: AemiKernels.Backend
-    ) {
-        planes.withUnsafeBufferPointer { qp in
-            signCorpus.withUnsafeBufferPointer { sp in
-                rawDots.withUnsafeMutableBufferPointer { op in
-                    if let mask {
-                        mask.withUnsafeBufferPointer { mp in
-                            unsafe AemiKernels.turboQuantScanSign1(
-                                queryPlanes: qp.baseAddress!,
-                                signCorpus: sp.baseAddress!,
-                                geometry: (signByteWidth, count),
-                                mask: mp.baseAddress!,
-                                into: op.baseAddress!,
-                                backend: backend
-                            )
-                        }
-                    } else {
-                        unsafe AemiKernels.turboQuantScanSign1(
-                            queryPlanes: qp.baseAddress!,
-                            signCorpus: sp.baseAddress!,
-                            geometry: (signByteWidth, count),
-                            mask: nil,
-                            into: op.baseAddress!,
-                            backend: backend
-                        )
-                    }
-                }
-            }
-        }
-    }
-
     func scoreAllSMMLA(
         qRot: [Float],
         mask: [UInt64]?,

@@ -4,6 +4,8 @@ internal import AemiKernels
     internal import Darwin
 #elseif canImport(Glibc)
     internal import Glibc
+#elseif canImport(Musl)
+    internal import Musl
 #endif
 
 extension TurboQuantIndex {

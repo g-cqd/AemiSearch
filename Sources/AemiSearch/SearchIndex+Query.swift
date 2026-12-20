@@ -2,6 +2,8 @@
     internal import Darwin
 #elseif canImport(Glibc)
     internal import Glibc
+#elseif canImport(Musl)
+    internal import Musl
 #endif
 
 /// Searching (BM25, k1 1.2 and b 0.75) with **Block-Max Pruning (BMP / Block-Max WAND)** over 128-document blocks

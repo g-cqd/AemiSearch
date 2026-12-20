@@ -5,6 +5,8 @@ internal import AemiKernels
     internal import Darwin
 #elseif canImport(Glibc)
     internal import Glibc
+#elseif canImport(Musl)
+    internal import Musl
 #endif
 
 /// Deterministic 2-round globally-permuted block-Hadamard orthogonal transform (`R = H_B D_1 P_1 H_B D_0 P_0`).

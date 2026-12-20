@@ -4,6 +4,8 @@ internal import Synchronization
     internal import Darwin
 #elseif canImport(Glibc)
     internal import Glibc
+#elseif canImport(Musl)
+    internal import Musl
 #endif
 
 /// Optimal Lloyd-Max scalar quantization codebook for the exact finite-dimensional marginal

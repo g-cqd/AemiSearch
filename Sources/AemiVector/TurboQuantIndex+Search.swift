@@ -10,7 +10,6 @@ internal import AemiKernels
 #endif
 #if canImport(Dispatch)
     internal import Dispatch
-    internal import Synchronization
 #endif
 
 extension TurboQuantIndex {
@@ -296,7 +295,7 @@ extension TurboQuantIndex {
                 // Align shard boundaries to 64 rows so `mask` bit-word indexing needs no shifting.
                 let blocks = (count + 63) >> 6
                 let blocksPerShard = (blocks + shardCount - 1) / shardCount
-                let buckets = Mutex<[[(slot: Int, score: Float)]]>(Array(repeating: [], count: shardCount))
+                let buckets = Lock<[[(slot: Int, score: Float)]]>(Array(repeating: [], count: shardCount))
                 DispatchQueue.concurrentPerform(iterations: shardCount) { shard in
                     let start = shard * blocksPerShard * 64
                     let end = min(count, (shard + 1) * blocksPerShard * 64)

@@ -1,4 +1,4 @@
-internal import Synchronization
+internal import AemiKernel
 
 #if canImport(Darwin)
     internal import Darwin
@@ -20,7 +20,7 @@ public struct BetaLloydMaxCodebook: Sendable, Equatable {
         let dimension: Int
     }
 
-    private static let cache = Mutex<[CacheKey: BetaLloydMaxCodebook]>([:])
+    private static let cache = Lock<[CacheKey: BetaLloydMaxCodebook]>([:])
 
     /// Bit width per coordinate (`2`, `3`, or `4`).
     public let bits: Int
